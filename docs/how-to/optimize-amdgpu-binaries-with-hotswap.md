@@ -74,6 +74,12 @@ The editor uses `HYPERLOOM_HOTSWAP_MODEL` when set, otherwise the normal
 Hyperloom Claude model configuration. It can only read and edit the isolated
 `candidate.ll`; it cannot run commands or modify the source checkout.
 
+`HYPERLOOM_HOTSWAP_MAX_ATTEMPTS` controls the number of fresh model turns and
+defaults to `3` (maximum `8`). After each turn, Hyperloom compiles and evaluates
+the candidate, then gives the next turn the TraceLens context, correctness
+result, evaluator metrics, and original/raised/candidate timings. The next turn
+starts from the fastest correct IR found so far.
+
 Run Hyperloom normally. A registered binary is added to the routable kernel set
 without being mislabeled as reusable source. It uses a separate serial
 `hotswap_ir` lane even when GEAK owns the normal source-kernel phase.

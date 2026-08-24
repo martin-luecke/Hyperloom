@@ -2117,6 +2117,9 @@ def _run_hotswap_ir_attempt(
     workspace = run_dir / "hotswap_ir" / attempt_id
     timeout_s = max(60, int(float(getattr(args, "budget_minutes", 60) or 60) * 60))
     try:
+        max_attempts = int(os.environ.get("HYPERLOOM_HOTSWAP_MAX_ATTEMPTS", "3"))
+        if max_attempts < 1 or max_attempts > 8:
+            raise ValueError("HYPERLOOM_HOTSWAP_MAX_ATTEMPTS must be between 1 and 8")
         result = asyncio.run(
             backend.prepare_validate_and_optimize_binary(
                 candidate,
@@ -2124,6 +2127,7 @@ def _run_hotswap_ir_attempt(
                 tools=_hotswap_toolchain(),
                 model=os.environ.get("HYPERLOOM_HOTSWAP_MODEL", "").strip() or None,
                 attempt_name="opus-edit",
+                max_attempts=max_attempts,
                 timeout_seconds=timeout_s,
             )
         )
@@ -2179,6 +2183,8 @@ def _run_hotswap_ir_attempt(
         "original_us": original_us,
         "raised_us": raised_us,
         "candidate_us": candidate_us,
+        "iteration_attempts": list(result.get("attempts") or []),
+        "attempt_count": int(result.get("attempt_count") or 0),
         "candidate_artifact_path": artifact_path,
         "artifact_kind": HOTSWAP_ARTIFACT_KIND,
         "artifact_bundle": artifact_bundle,

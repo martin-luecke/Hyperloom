@@ -151,6 +151,18 @@ def _fake_sdk(captured: dict[str, Any]) -> Any:
     )
 
 
+def _failing_sdk() -> Any:
+    async def query(**_kwargs):
+        raise RuntimeError("OAuth session expired")
+        yield
+
+    return SimpleNamespace(
+        query=query,
+        ClaudeAgentOptions=_FakeOptions,
+        HookMatcher=_FakeHookMatcher,
+    )
+
+
 @pytest.mark.asyncio
 async def test_run_attempt_isolates_model_edit_and_gates_promotion(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
@@ -191,6 +203,23 @@ print(json.dumps({
     assert captured["options"]["setting_sources"] == []
     assert "Bash" in captured["options"]["disallowed_tools"]
     assert json.loads((workspace / "attempts" / "smoke" / "result.json").read_text())["promotable"] is True
+
+
+@pytest.mark.asyncio
+async def test_model_transport_failure_uses_optimizer_error(tmp_path: Path) -> None:
+    tools = _tools(tmp_path)
+    workspace, raised = _validated_workspace(tmp_path, tools)
+    created = hotswap_ir_optimizer.create_attempt(
+        workspace,
+        raised_build_key=raised["build_key"],
+        attempt_name="model-failure",
+    )
+
+    with pytest.raises(hotswap_ir_optimizer.HotSwapIROptimizerError, match="OAuth session expired"):
+        await hotswap_ir_optimizer.edit_attempt_with_claude(
+            created["attempt_path"],
+            sdk_module=_failing_sdk(),
+        )
 
 
 @pytest.mark.asyncio
@@ -313,6 +342,7 @@ print(json.dumps({
 """,
     )
 
+    captured: dict[str, Any] = {}
     result = await hotswap_ir_optimizer.prepare_validate_and_optimize_binary(
         {
             "binary_artifact": str(source),
@@ -320,12 +350,14 @@ print(json.dumps({
             "source_isa": "gfx950",
             "evaluator_argv": [str(evaluator)],
             "install_target": str(source),
+            "gpu_pct": 12.5,
+            "bound_type": "memory",
         },
         workspace=tmp_path / "workspace",
         tools=tools,
         model="claude-opus-5",
         attempt_name="integrated",
-        sdk_module=_fake_sdk({}),
+        sdk_module=_fake_sdk(captured),
     )
 
     assert result["status"] == "passed"
@@ -333,3 +365,116 @@ print(json.dumps({
     assert result["artifact_kind"] == "amdgpu_code_object"
     assert Path(result["candidate_artifact_path"]).is_file()
     assert result["raised_evaluation"]["correctness_passed"] is True
+    assert result["attempt_count"] == 3
+    assert "TraceLens context" in captured["prompt"]
+    assert '"gpu_pct": 12.5' in captured["prompt"]
+    assert "Previous attempt feedback" in captured["prompt"]
+    assert '"raised_us": 10.0' in captured["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_optimization_loop_feeds_back_results_and_keeps_best_seed(tmp_path: Path, monkeypatch) -> None:
+    ir_paths = []
+    calls: list[dict[str, Any]] = []
+    outcomes = [
+        (10.0, True),
+        (11.0, False),
+        (8.0, True),
+    ]
+    for index in range(3):
+        path = tmp_path / f"candidate-{index + 1}.ll"
+        path.write_text(f"; candidate {index + 1}\n", encoding="utf-8")
+        ir_paths.append(path)
+
+    async def run_attempt(*_args, **kwargs):
+        iteration = len(calls)
+        calls.append(kwargs)
+        candidate_us, correct = outcomes[iteration]
+        return {
+            "status": "passed" if correct and candidate_us < 9.0 else "rejected",
+            "candidate_artifact_path": str(tmp_path / f"candidate-{iteration + 1}.co"),
+            "candidate_ir_archive": str(ir_paths[iteration]),
+            "promotable": correct and candidate_us < 9.0,
+            "evaluation": {
+                "correctness_passed": correct,
+                "engagement_passed": True,
+                "faster_than_raised": candidate_us < 12.0,
+                "faster_than_original": candidate_us < 9.0,
+                "evaluator": {
+                    "original_us": 9.0,
+                    "raised_us": 12.0,
+                    "candidate_us": candidate_us,
+                    "vgpr_count": 48 + iteration,
+                },
+            },
+        }
+
+    monkeypatch.setattr(hotswap_ir_optimizer, "run_optimization_attempt", run_attempt)
+
+    result = await hotswap_ir_optimizer.run_optimization_loop(
+        tmp_path / "workspace",
+        raised_build_key="a" * 64,
+        opt_path="opt",
+        llc_path="llc",
+        linker_path="ld.lld",
+        evaluator_argv=["evaluate"],
+        max_attempts=3,
+        trace_context={"gpu_pct": 12.5, "bound_type": "memory"},
+    )
+
+    assert result["attempt_count"] == 3
+    assert result["best_candidate_us"] == 8.0
+    assert result["candidate_ir_archive"] == str(ir_paths[2])
+    assert calls[0]["seed_ir_path"] is None
+    assert calls[1]["seed_ir_path"] == str(ir_paths[0])
+    assert calls[2]["seed_ir_path"] == str(ir_paths[0])
+    assert calls[1]["feedback"]["measurements"]["candidate_us"] == 10.0
+    assert calls[1]["feedback"]["measurements"]["vgpr_count"] == 48
+    assert calls[0]["trace_context"]["bound_type"] == "memory"
+
+
+@pytest.mark.asyncio
+async def test_optimization_loop_feeds_failure_to_next_attempt(tmp_path: Path, monkeypatch) -> None:
+    calls: list[dict[str, Any]] = []
+    candidate_ir = tmp_path / "candidate.ll"
+    candidate_ir.write_text("; candidate\n", encoding="utf-8")
+
+    async def run_attempt(*_args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise hotswap_ir_optimizer.HotSwapIROptimizerError("candidate failed to compile")
+        return {
+            "status": "passed",
+            "candidate_artifact_path": str(tmp_path / "candidate.co"),
+            "candidate_ir_archive": str(candidate_ir),
+            "promotable": True,
+            "evaluation": {
+                "correctness_passed": True,
+                "engagement_passed": True,
+                "faster_than_raised": True,
+                "faster_than_original": True,
+                "evaluator": {
+                    "original_us": 10.0,
+                    "raised_us": 11.0,
+                    "candidate_us": 9.0,
+                },
+            },
+        }
+
+    monkeypatch.setattr(hotswap_ir_optimizer, "run_optimization_attempt", run_attempt)
+
+    result = await hotswap_ir_optimizer.run_optimization_loop(
+        tmp_path / "workspace",
+        raised_build_key="a" * 64,
+        opt_path="opt",
+        llc_path="llc",
+        linker_path="ld.lld",
+        evaluator_argv=["evaluate"],
+        max_attempts=2,
+    )
+
+    assert result["attempt_count"] == 2
+    assert result["attempts"][0]["status"] == "failed"
+    assert calls[1]["feedback"]["error_type"] == "HotSwapIROptimizerError"
+    assert calls[1]["feedback"]["error"] == "candidate failed to compile"
+    assert calls[1]["seed_ir_path"] is None

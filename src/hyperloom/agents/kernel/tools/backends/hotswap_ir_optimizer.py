@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess  # nosec B404
 import tempfile
+import time
 import uuid
 from contextlib import aclosing
 from pathlib import Path
@@ -97,6 +98,7 @@ def create_attempt(
     *,
     raised_build_key: str,
     attempt_name: str | None = None,
+    seed_ir_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create an isolated candidate from a validated HotSwap-raised baseline."""
     root = Path(workspace).expanduser().resolve()
@@ -111,7 +113,10 @@ def create_attempt(
     temporary = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=destination.parent))
     try:
         candidate = temporary / "candidate.ll"
-        shutil.copyfile(handoff["baseline_ir_path"], candidate)
+        seed = Path(seed_ir_path).expanduser().resolve() if seed_ir_path else Path(handoff["baseline_ir_path"])
+        if not seed.is_file() or seed.is_symlink():
+            raise HotSwapIROptimizerError(f"candidate seed is not a regular file: {seed}")
+        shutil.copyfile(seed, candidate)
         payload = {
             "schema_version": _SCHEMA_VERSION,
             "status": "created",
@@ -123,6 +128,7 @@ def create_attempt(
             "raised_build_key": raised_build_key,
             "pipeline_key": handoff["pipeline_key"],
             "candidate_ir": "candidate.ll",
+            "seed_ir_path": str(seed),
             "initial_ir_sha256": _sha256(candidate),
         }
         _write_json(temporary / "attempt.json", payload)
@@ -134,7 +140,23 @@ def create_attempt(
     return {**payload, "attempt_path": str(destination), "candidate_ir_path": str(destination / "candidate.ll")}
 
 
-def _model_prompt(kernel: str, source_isa: str) -> str:
+def _model_prompt(
+    kernel: str,
+    source_isa: str,
+    *,
+    trace_context: Mapping[str, Any] | None = None,
+    feedback: Mapping[str, Any] | None = None,
+) -> str:
+    def render(value: Mapping[str, Any]) -> str:
+        text = json.dumps(value, indent=2, sort_keys=True, default=str)
+        return text if len(text) <= 6000 else text[:6000] + "\n[truncated]"
+
+    context_block = ""
+    if trace_context:
+        context_block = f"\nTraceLens context:\n{render(trace_context)}\n"
+    feedback_block = ""
+    if feedback:
+        feedback_block = f"\nPrevious attempt feedback:\n{render(feedback)}\n"
     return f"""Optimize the LLVM IR in candidate.ll for AMDGPU {source_isa} kernel {kernel}.
 
 This file was raised from a working binary by HotSwap. Edit candidate.ll in place. Preserve the
@@ -142,6 +164,10 @@ kernel's exact semantics, signature, calling convention, target triple, data lay
 attributes. Do not change launch parameters or the kernarg layout. Focus only on kernel execution
 speed. You may simplify, canonicalize, or restructure the function body when that is justified by
 the IR, but do not replace it with guessed source-level behavior.
+{context_block}{feedback_block}
+Use the measurements above to make a materially different change when a prior attempt did not
+improve. Retain a prior optimization when it is the current best and refine it rather than reverting
+to slower code.
 
 Use only Read and Edit, only on candidate.ll. Make one focused optimization pass and stop after the
 edit. Do not run commands or access any other file."""
@@ -188,6 +214,8 @@ async def edit_attempt_with_claude(
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
     max_turns: int = 8,
     sdk_module: Any | None = None,
+    trace_context: Mapping[str, Any] | None = None,
+    feedback: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Let one Claude agent edit only this attempt's candidate.ll."""
     root = Path(attempt).expanduser().resolve()
@@ -223,7 +251,12 @@ async def edit_attempt_with_claude(
         hooks={"PreToolUse": [hook]},
         env=child_env,
     )
-    prompt = _model_prompt(str(manifest["kernel"]), str(manifest["source_isa"]))
+    prompt = _model_prompt(
+        str(manifest["kernel"]),
+        str(manifest["source_isa"]),
+        trace_context=trace_context,
+        feedback=feedback,
+    )
     result_text = ""
     usage: dict[str, Any] | None = None
     session_id: str | None = None
@@ -253,6 +286,10 @@ async def edit_attempt_with_claude(
         await asyncio.wait_for(drive(), timeout=max(1, timeout_seconds))
     except asyncio.TimeoutError as exc:
         raise HotSwapIROptimizerError(f"Claude edit timed out after {timeout_seconds}s") from exc
+    except HotSwapIROptimizerError:
+        raise
+    except Exception as exc:
+        raise HotSwapIROptimizerError(f"Claude edit failed: {exc}") from exc
     if candidate.is_symlink() or not candidate.is_file():
         raise HotSwapIROptimizerError("the model replaced candidate.ll with a non-regular file")
     edited_digest = _sha256(candidate)
@@ -395,12 +432,16 @@ async def run_optimization_attempt(
     attempt_name: str | None = None,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
     sdk_module: Any | None = None,
+    seed_ir_path: str | Path | None = None,
+    trace_context: Mapping[str, Any] | None = None,
+    feedback: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create, edit, rebuild, and evaluate one isolated HotSwap IR candidate."""
     created = create_attempt(
         workspace,
         raised_build_key=raised_build_key,
         attempt_name=attempt_name,
+        seed_ir_path=seed_ir_path,
     )
     attempt_path = Path(created["attempt_path"])
     edited = await edit_attempt_with_claude(
@@ -408,6 +449,8 @@ async def run_optimization_attempt(
         model=model,
         timeout_seconds=timeout_seconds,
         sdk_module=sdk_module,
+        trace_context=trace_context,
+        feedback=feedback,
     )
     build = hotswap_ir.rebuild_candidate(
         workspace,
@@ -444,6 +487,150 @@ async def run_optimization_attempt(
     return result
 
 
+def _trace_context(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    keys = (
+        "name",
+        "device_kernel_name",
+        "gpu_pct",
+        "duration_us",
+        "call_count",
+        "bound_type",
+        "shapes",
+        "shape_provenance",
+        "optimization_notes",
+    )
+    return {key: candidate[key] for key in keys if candidate.get(key) not in (None, "", [], {})}
+
+
+def _iteration_feedback(result: Mapping[str, Any], *, iteration: int) -> dict[str, Any]:
+    evaluation = result.get("evaluation") if isinstance(result.get("evaluation"), Mapping) else {}
+    evaluator = evaluation.get("evaluator") if isinstance(evaluation.get("evaluator"), Mapping) else {}
+    return {
+        "iteration": iteration,
+        "status": result.get("status"),
+        "correctness_passed": evaluation.get("correctness_passed"),
+        "engagement_passed": evaluation.get("engagement_passed"),
+        "faster_than_raised": evaluation.get("faster_than_raised"),
+        "faster_than_original": evaluation.get("faster_than_original"),
+        "measurements": dict(evaluator),
+    }
+
+
+async def run_optimization_loop(
+    workspace: str | Path,
+    *,
+    raised_build_key: str,
+    opt_path: str | Path,
+    llc_path: str | Path,
+    linker_path: str | Path,
+    evaluator_argv: Sequence[str],
+    llvm_as_path: str | Path | None = None,
+    opt_level: int = 3,
+    model: str | None = None,
+    attempt_name: str = "opus-edit",
+    max_attempts: int = 3,
+    timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
+    sdk_module: Any | None = None,
+    trace_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Iteratively edit, measure, and retain the fastest correct candidate."""
+    if max_attempts < 1 or max_attempts > 8:
+        raise ValueError("max_attempts must be between 1 and 8")
+    deadline = time.monotonic() + max(1, timeout_seconds)
+    seed_ir_path: str | None = None
+    seed_speedup: float | None = None
+    feedback: dict[str, Any] | None = None
+    best: dict[str, Any] | None = None
+    best_us: float | None = None
+    best_speedup: float | None = None
+    attempts: list[dict[str, Any]] = []
+
+    for iteration in range(1, max_attempts + 1):
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            attempts.append({"iteration": iteration, "status": "timeout", "error": "optimization budget exhausted"})
+            break
+        name = f"{attempt_name}-{iteration}"
+        try:
+            result = await run_optimization_attempt(
+                workspace,
+                raised_build_key=raised_build_key,
+                llvm_as_path=llvm_as_path,
+                opt_path=opt_path,
+                llc_path=llc_path,
+                linker_path=linker_path,
+                evaluator_argv=evaluator_argv,
+                opt_level=opt_level,
+                model=model,
+                attempt_name=name,
+                timeout_seconds=remaining,
+                sdk_module=sdk_module,
+                seed_ir_path=seed_ir_path,
+                trace_context=trace_context,
+                feedback=feedback,
+            )
+        except (FileNotFoundError, hotswap_ir.HotSwapIRError, ValueError) as exc:
+            failed = {
+                "iteration": iteration,
+                "attempt": name,
+                "status": "failed",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[-_DIAGNOSTIC_LIMIT:],
+            }
+            attempts.append(failed)
+            feedback = failed
+            if best_speedup is not None:
+                feedback["best_speedup_vs_original"] = best_speedup
+            continue
+
+        recorded = {**result, "iteration": iteration}
+        attempts.append(recorded)
+        feedback = _iteration_feedback(result, iteration=iteration)
+        evaluation = result.get("evaluation") if isinstance(result.get("evaluation"), Mapping) else {}
+        evaluator = evaluation.get("evaluator") if isinstance(evaluation.get("evaluator"), Mapping) else {}
+        original_us = evaluator.get("original_us")
+        raised_us = evaluator.get("raised_us")
+        candidate_us = evaluator.get("candidate_us")
+        valid = (
+            evaluation.get("correctness_passed") is True
+            and evaluation.get("engagement_passed") is True
+            and isinstance(original_us, (int, float))
+            and original_us > 0
+            and isinstance(candidate_us, (int, float))
+            and candidate_us > 0
+        )
+        candidate_speedup = float(original_us) / float(candidate_us) if valid else None
+        if candidate_speedup is not None and (best_speedup is None or candidate_speedup > best_speedup):
+            best = result
+            best_us = float(candidate_us)
+            best_speedup = candidate_speedup
+        raised_speedup = (
+            float(original_us) / float(raised_us)
+            if valid and isinstance(raised_us, (int, float)) and raised_us > 0
+            else None
+        )
+        if candidate_speedup is not None and (
+            (seed_speedup is None and raised_speedup is not None and candidate_speedup > raised_speedup)
+            or (seed_speedup is not None and candidate_speedup > seed_speedup)
+        ):
+            seed_ir_path = str(result.get("candidate_ir_archive") or "") or None
+            seed_speedup = candidate_speedup
+        if best_speedup is not None:
+            feedback["best_speedup_vs_original"] = best_speedup
+            feedback["next_seed"] = "best correct candidate" if seed_ir_path else "HotSwap-raised baseline"
+
+    if best is None:
+        detail = attempts[-1].get("error") if attempts else "no attempts ran"
+        raise HotSwapIROptimizerError(f"no correct HotSwap IR candidate was produced: {detail}")
+    return {
+        **best,
+        "attempts": attempts,
+        "attempt_count": len(attempts),
+        "best_candidate_us": best_us,
+        "best_speedup_vs_original": best_speedup,
+    }
+
+
 async def prepare_validate_and_optimize_binary(
     candidate: Mapping[str, Any],
     *,
@@ -451,6 +638,7 @@ async def prepare_validate_and_optimize_binary(
     tools: Mapping[str, str | Path],
     model: str | None = None,
     attempt_name: str | None = None,
+    max_attempts: int = 3,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
     sdk_module: Any | None = None,
 ) -> dict[str, Any]:
@@ -513,7 +701,7 @@ async def prepare_validate_and_optimize_binary(
     if not raised_passed:
         raise HotSwapIROptimizerError("HotSwap-raised baseline failed the evaluator correctness gate")
 
-    result = await run_optimization_attempt(
+    result = await run_optimization_loop(
         root,
         raised_build_key=raised["build_key"],
         llvm_as_path=tools["llvm_as"],
@@ -522,9 +710,11 @@ async def prepare_validate_and_optimize_binary(
         linker_path=tools["linker"],
         evaluator_argv=evaluator_argv,
         model=model,
-        attempt_name=attempt_name,
+        attempt_name=attempt_name or "opus-edit",
+        max_attempts=max_attempts,
         timeout_seconds=timeout_seconds,
         sdk_module=sdk_module,
+        trace_context=_trace_context(candidate),
     )
     return {
         **result,
