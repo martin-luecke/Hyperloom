@@ -264,11 +264,11 @@ def test_hotswap_attempt_normalizes_backend_result(tmp_path: Path, monkeypatch) 
             "candidate_ir_archive": str(candidate_ir),
             "workspace": str(workspace),
             "attempt_path": str(attempt),
-            "identity_artifact_path": str(tmp_path / "identity.co"),
+            "raised_artifact_path": str(tmp_path / "raised.co"),
             "evaluation": {
                 "correctness_passed": True,
                 "engagement_passed": True,
-                "evaluator": {"original_us": 12.0, "identity_us": 11.0, "candidate_us": 10.0},
+                "evaluator": {"original_us": 12.0, "raised_us": 11.0, "candidate_us": 10.0},
             },
         }
 

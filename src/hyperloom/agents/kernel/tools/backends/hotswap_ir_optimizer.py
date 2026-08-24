@@ -95,12 +95,12 @@ def _load_attempt(attempt: Path) -> dict[str, Any]:
 def create_attempt(
     workspace: str | Path,
     *,
-    identity_build_key: str,
+    raised_build_key: str,
     attempt_name: str | None = None,
 ) -> dict[str, Any]:
-    """Create an isolated candidate from an identity-validated workspace."""
+    """Create an isolated candidate from a validated HotSwap-raised baseline."""
     root = Path(workspace).expanduser().resolve()
-    handoff = hotswap_ir.optimization_handoff(root, identity_build_key=identity_build_key)
+    handoff = hotswap_ir.optimization_handoff(root, raised_build_key=raised_build_key)
     name = attempt_name or f"attempt-{uuid.uuid4().hex[:12]}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name):
         raise ValueError(f"invalid attempt name: {name!r}")
@@ -120,7 +120,7 @@ def create_attempt(
             "attempt": name,
             "kernel": handoff["kernel"],
             "source_isa": handoff["source_isa"],
-            "identity_build_key": identity_build_key,
+            "raised_build_key": raised_build_key,
             "pipeline_key": handoff["pipeline_key"],
             "candidate_ir": "candidate.ll",
             "initial_ir_sha256": _sha256(candidate),
@@ -276,48 +276,48 @@ async def edit_attempt_with_claude(
 def evaluate_attempt(
     workspace: str | Path,
     *,
-    identity_build_key: str,
+    raised_build_key: str,
     candidate_build_key: str,
     evaluator_argv: Sequence[str],
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Evaluate original, identity, and edited objects with one external harness.
+    """Evaluate original, raised, and edited objects with one external harness.
 
     The three object paths are appended to ``evaluator_argv`` in that order.
     The harness must emit a JSON object containing ``correctness_passed``,
-    ``engagement_passed``, ``original_us``, ``identity_us``, and
+    ``engagement_passed``, ``original_us``, ``raised_us``, and
     ``candidate_us``.
     """
     if not evaluator_argv or any(not isinstance(item, str) or not item for item in evaluator_argv):
         raise ValueError("evaluator_argv must contain at least one non-empty argument")
     root = Path(workspace).expanduser().resolve()
-    hotswap_ir.optimization_handoff(root, identity_build_key=identity_build_key)
+    hotswap_ir.optimization_handoff(root, raised_build_key=raised_build_key)
     manifest = hotswap_ir._load_manifest(root)
-    identity = hotswap_ir._load_build(root, identity_build_key)
+    raised = hotswap_ir._load_build(root, raised_build_key)
     candidate = hotswap_ir._load_build(root, candidate_build_key)
-    if candidate["pipeline_key"] != identity["pipeline_key"]:
-        raise HotSwapIROptimizerError("candidate and identity builds use different pipelines")
-    if candidate.get("is_identity_build"):
-        raise HotSwapIROptimizerError("candidate build contains unchanged identity IR")
+    if candidate["pipeline_key"] != raised["pipeline_key"]:
+        raise HotSwapIROptimizerError("candidate and HotSwap-raised builds use different pipelines")
+    if candidate.get("is_raised_build"):
+        raise HotSwapIROptimizerError("candidate build contains unchanged HotSwap-raised IR")
     baseline = root / str((manifest.get("artifacts") or {}).get("baseline_code_object") or "")
     completed, payload = _run_evaluator(
         evaluator_argv,
         baseline,
-        Path(str(identity["artifact_path"])),
+        Path(str(raised["artifact_path"])),
         Path(str(candidate["artifact_path"])),
         timeout_seconds=timeout_seconds,
     )
     correctness = payload.get("correctness_passed") is True
-    artifact_changed = candidate.get("code_object_sha256") != identity.get("code_object_sha256")
+    artifact_changed = candidate.get("code_object_sha256") != raised.get("code_object_sha256")
     engagement = payload.get("engagement_passed") is True and artifact_changed
     original_us = payload.get("original_us")
-    identity_us = payload.get("identity_us")
+    raised_us = payload.get("raised_us")
     candidate_us = payload.get("candidate_us")
-    faster_than_identity = (
-        isinstance(identity_us, (int, float))
+    faster_than_raised = (
+        isinstance(raised_us, (int, float))
         and isinstance(candidate_us, (int, float))
         and candidate_us > 0
-        and candidate_us < identity_us
+        and candidate_us < raised_us
     )
     faster_than_original = (
         isinstance(original_us, (int, float))
@@ -334,9 +334,9 @@ def evaluate_attempt(
         "correctness_passed": correctness,
         "engagement_passed": engagement,
         "candidate_artifact_changed": artifact_changed,
-        "faster_than_identity": faster_than_identity,
+        "faster_than_raised": faster_than_raised,
         "faster_than_original": faster_than_original,
-        "identity_build_key": identity_build_key,
+        "raised_build_key": raised_build_key,
         "candidate_build_key": candidate_build_key,
         "evaluator_returncode": completed.returncode,
         "evaluator": payload,
@@ -347,7 +347,7 @@ def evaluate_attempt(
 def _run_evaluator(
     evaluator_argv: Sequence[str],
     original: Path,
-    identity: Path,
+    raised: Path,
     candidate: Path,
     *,
     timeout_seconds: int,
@@ -355,7 +355,7 @@ def _run_evaluator(
     """Run the external three-object evaluator and parse its final JSON line."""
     if not evaluator_argv or any(not isinstance(item, str) or not item for item in evaluator_argv):
         raise ValueError("evaluator_argv must contain at least one non-empty argument")
-    command = [*evaluator_argv, str(original), str(identity), str(candidate)]
+    command = [*evaluator_argv, str(original), str(raised), str(candidate)]
     try:
         completed = subprocess.run(  # nosec B603
             command,
@@ -384,7 +384,7 @@ def _run_evaluator(
 async def run_optimization_attempt(
     workspace: str | Path,
     *,
-    identity_build_key: str,
+    raised_build_key: str,
     opt_path: str | Path,
     llc_path: str | Path,
     linker_path: str | Path,
@@ -399,7 +399,7 @@ async def run_optimization_attempt(
     """Create, edit, rebuild, and evaluate one isolated HotSwap IR candidate."""
     created = create_attempt(
         workspace,
-        identity_build_key=identity_build_key,
+        raised_build_key=raised_build_key,
         attempt_name=attempt_name,
     )
     attempt_path = Path(created["attempt_path"])
@@ -421,7 +421,7 @@ async def run_optimization_attempt(
     )
     evaluation = evaluate_attempt(
         workspace,
-        identity_build_key=identity_build_key,
+        raised_build_key=raised_build_key,
         candidate_build_key=build["build_key"],
         evaluator_argv=evaluator_argv,
         timeout_seconds=timeout_seconds,
@@ -433,7 +433,7 @@ async def run_optimization_attempt(
         "attempt": created["attempt"],
         "attempt_path": str(attempt_path),
         "model": edited["model"],
-        "identity_build_key": identity_build_key,
+        "raised_build_key": raised_build_key,
         "candidate_build_key": build["build_key"],
         "candidate_artifact_path": build["artifact_path"],
         "candidate_ir_archive": build["candidate_ir_archive"],
@@ -477,7 +477,7 @@ async def prepare_validate_and_optimize_binary(
         llvm_as_path=tools["llvm_as"],
         timeout_seconds=timeout_seconds,
     )
-    identity = hotswap_ir.rebuild_candidate(
+    raised = hotswap_ir.rebuild_candidate(
         root,
         llvm_as_path=tools["llvm_as"],
         opt_path=tools["opt"],
@@ -487,35 +487,35 @@ async def prepare_validate_and_optimize_binary(
     )
     manifest = hotswap_ir._load_manifest(root)
     original = root / str((manifest.get("artifacts") or {}).get("baseline_code_object") or "")
-    identity_path = Path(str(identity["artifact_path"]))
-    identity_process, identity_evidence = _run_evaluator(
+    raised_path = Path(str(raised["artifact_path"]))
+    raised_process, raised_evidence = _run_evaluator(
         evaluator_argv,
         original,
-        identity_path,
-        identity_path,
+        raised_path,
+        raised_path,
         timeout_seconds=timeout_seconds,
     )
-    identity_passed = (
-        identity_process.returncode == 0
-        and identity_evidence.get("correctness_passed") is True
-        and identity_evidence.get("engagement_passed") is True
+    raised_passed = (
+        raised_process.returncode == 0
+        and raised_evidence.get("correctness_passed") is True
+        and raised_evidence.get("engagement_passed") is True
     )
-    hotswap_ir.record_identity_validation(
+    hotswap_ir.record_raised_validation(
         root,
-        build_key=identity["build_key"],
-        passed=identity_passed,
+        build_key=raised["build_key"],
+        passed=raised_passed,
         evidence={
-            "returncode": identity_process.returncode,
-            "evaluator": identity_evidence,
-            "stderr_tail": identity_process.stderr[-_DIAGNOSTIC_LIMIT:],
+            "returncode": raised_process.returncode,
+            "evaluator": raised_evidence,
+            "stderr_tail": raised_process.stderr[-_DIAGNOSTIC_LIMIT:],
         },
     )
-    if not identity_passed:
-        raise HotSwapIROptimizerError("identity rebuild failed the evaluator correctness gate")
+    if not raised_passed:
+        raise HotSwapIROptimizerError("HotSwap-raised baseline failed the evaluator correctness gate")
 
     result = await run_optimization_attempt(
         root,
-        identity_build_key=identity["build_key"],
+        raised_build_key=raised["build_key"],
         llvm_as_path=tools["llvm_as"],
         opt_path=tools["opt"],
         llc_path=tools["llc"],
@@ -530,8 +530,8 @@ async def prepare_validate_and_optimize_binary(
         **result,
         "workspace": str(root),
         "prepared_manifest": prepared["manifest_path"],
-        "identity_artifact_path": identity["artifact_path"],
-        "identity_evaluation": identity_evidence,
+        "raised_artifact_path": raised["artifact_path"],
+        "raised_evaluation": raised_evidence,
         "install_target": str(candidate.get("install_target") or candidate["binary_artifact"]),
         "artifact_kind": "amdgpu_code_object",
     }
@@ -540,7 +540,7 @@ async def prepare_validate_and_optimize_binary(
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace")
-    parser.add_argument("--identity-build-key", required=True)
+    parser.add_argument("--raised-build-key", required=True)
     parser.add_argument("--llvm-as", default="")
     parser.add_argument("--opt", required=True)
     parser.add_argument("--llc", required=True)
@@ -555,7 +555,7 @@ def _main(argv: list[str] | None = None) -> int:
         result = asyncio.run(
             run_optimization_attempt(
                 args.workspace,
-                identity_build_key=args.identity_build_key,
+                raised_build_key=args.raised_build_key,
                 llvm_as_path=args.llvm_as or None,
                 opt_path=args.opt,
                 llc_path=args.llc,

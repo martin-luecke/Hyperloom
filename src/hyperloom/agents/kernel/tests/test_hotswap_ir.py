@@ -143,8 +143,8 @@ def test_rebuild_emits_a_content_addressed_binary_result(tmp_path: Path) -> None
 
     assert result["status"] == "rebuilt"
     assert result["artifact_kind"] == "amdgpu_code_object"
-    assert result["is_identity_build"] is True
-    assert result["identity_validation_status"] == "not_run"
+    assert result["is_raised_build"] is True
+    assert result["raised_validation_status"] == "not_run"
     assert result["optimization_eligible"] is False
     assert Path(result["artifact_path"]).read_bytes().startswith(b"\x7fELF")
     assert Path(result["candidate_ir_archive"]).read_text() == _IR
@@ -167,7 +167,7 @@ def test_rebuild_accepts_and_archives_an_isolated_candidate(tmp_path: Path) -> N
         linker_path=tools["linker"],
     )
 
-    assert result["is_identity_build"] is False
+    assert result["is_raised_build"] is False
     assert Path(result["candidate_ir_archive"]).read_text().endswith("; isolated edit\n")
     assert (workspace / "candidate.ll").read_text() == _IR
 
@@ -215,7 +215,7 @@ def test_prepare_refuses_to_replace_an_existing_workspace(tmp_path: Path) -> Non
         )
 
 
-def test_identity_validation_unlocks_the_optimization_handoff(tmp_path: Path) -> None:
+def test_raised_validation_unlocks_the_optimization_handoff(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     workspace, _ = _prepare(tmp_path, tools)
     build = hotswap_ir.rebuild_candidate(
@@ -226,15 +226,15 @@ def test_identity_validation_unlocks_the_optimization_handoff(tmp_path: Path) ->
     )
 
     with pytest.raises(hotswap_ir.HotSwapIRIneligibleError, match="has not been recorded"):
-        hotswap_ir.optimization_handoff(workspace, identity_build_key=build["build_key"])
+        hotswap_ir.optimization_handoff(workspace, raised_build_key=build["build_key"])
 
-    validation = hotswap_ir.record_identity_validation(
+    validation = hotswap_ir.record_raised_validation(
         workspace,
         build_key=build["build_key"],
         passed=True,
         evidence={"validator": "unit-test", "max_error": 0.0},
     )
-    handoff = hotswap_ir.optimization_handoff(workspace, identity_build_key=build["build_key"])
+    handoff = hotswap_ir.optimization_handoff(workspace, raised_build_key=build["build_key"])
     cached = hotswap_ir.rebuild_candidate(
         workspace,
         opt_path=tools["opt"],
@@ -243,16 +243,16 @@ def test_identity_validation_unlocks_the_optimization_handoff(tmp_path: Path) ->
     )
     stored_build = json.loads((workspace / "builds" / build["build_key"] / "build.json").read_text())
 
-    assert validation["status"] == "identity_validated"
-    assert handoff["status"] == "identity_validated"
+    assert validation["status"] == "raised_validated"
+    assert handoff["status"] == "raised_validated"
     assert handoff["optimization_eligible"] is True
     assert handoff["editable_ir_path"] == str(workspace / "candidate.ll")
-    assert cached["identity_validation_status"] == "identity_validated"
+    assert cached["raised_validation_status"] == "raised_validated"
     assert cached["optimization_eligible"] is True
     assert "optimization_eligible" not in stored_build
 
 
-def test_failed_identity_validation_is_a_typed_refusal(tmp_path: Path) -> None:
+def test_failed_raised_validation_is_a_typed_refusal(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     workspace, _ = _prepare(tmp_path, tools)
     build = hotswap_ir.rebuild_candidate(
@@ -261,18 +261,18 @@ def test_failed_identity_validation_is_a_typed_refusal(tmp_path: Path) -> None:
         llc_path=tools["llc"],
         linker_path=tools["linker"],
     )
-    hotswap_ir.record_identity_validation(
+    hotswap_ir.record_raised_validation(
         workspace,
         build_key=build["build_key"],
         passed=False,
         evidence={"validator": "unit-test", "reason": "numerical mismatch"},
     )
 
-    with pytest.raises(hotswap_ir.HotSwapIRIneligibleError, match="failed identity validation"):
-        hotswap_ir.optimization_handoff(workspace, identity_build_key=build["build_key"])
+    with pytest.raises(hotswap_ir.HotSwapIRIneligibleError, match="failed validation"):
+        hotswap_ir.optimization_handoff(workspace, raised_build_key=build["build_key"])
 
 
-def test_edited_ir_cannot_be_recorded_as_an_identity_build(tmp_path: Path) -> None:
+def test_edited_ir_cannot_be_recorded_as_a_raised_build(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     workspace, _ = _prepare(tmp_path, tools)
     candidate = workspace / "candidate.ll"
@@ -284,9 +284,9 @@ def test_edited_ir_cannot_be_recorded_as_an_identity_build(tmp_path: Path) -> No
         linker_path=tools["linker"],
     )
 
-    assert build["is_identity_build"] is False
+    assert build["is_raised_build"] is False
     with pytest.raises(hotswap_ir.HotSwapIRError, match="unchanged baseline IR"):
-        hotswap_ir.record_identity_validation(
+        hotswap_ir.record_raised_validation(
             workspace,
             build_key=build["build_key"],
             passed=True,
@@ -294,19 +294,19 @@ def test_edited_ir_cannot_be_recorded_as_an_identity_build(tmp_path: Path) -> No
         )
 
 
-def test_identity_validation_is_scoped_to_the_exact_build_pipeline(tmp_path: Path) -> None:
+def test_raised_validation_is_scoped_to_the_exact_build_pipeline(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     workspace, _ = _prepare(tmp_path, tools)
-    identity = hotswap_ir.rebuild_candidate(
+    raised = hotswap_ir.rebuild_candidate(
         workspace,
         opt_path=tools["opt"],
         llc_path=tools["llc"],
         linker_path=tools["linker"],
         opt_level=3,
     )
-    hotswap_ir.record_identity_validation(
+    hotswap_ir.record_raised_validation(
         workspace,
-        build_key=identity["build_key"],
+        build_key=raised["build_key"],
         passed=True,
         evidence={"validator": "unit-test"},
     )

@@ -2144,7 +2144,7 @@ def _run_hotswap_ir_attempt(
     evaluation = dict(result.get("evaluation") or {})
     timing = dict(evaluation.get("evaluator") or {})
     original_us = timing.get("original_us")
-    identity_us = timing.get("identity_us")
+    raised_us = timing.get("raised_us")
     candidate_us = timing.get("candidate_us")
     speedup = 0.0
     if (
@@ -2177,7 +2177,7 @@ def _run_hotswap_ir_attempt(
         "engagement_passed": evaluation.get("engagement_passed") is True,
         "micro_speedup": speedup,
         "original_us": original_us,
-        "identity_us": identity_us,
+        "raised_us": raised_us,
         "candidate_us": candidate_us,
         "candidate_artifact_path": artifact_path,
         "artifact_kind": HOTSWAP_ARTIFACT_KIND,
@@ -2189,7 +2189,7 @@ def _run_hotswap_ir_attempt(
         "backend_paths": {
             "hotswap_workspace": str(result.get("workspace") or workspace),
             "candidate_ir": str(result.get("candidate_ir_archive") or ""),
-            "identity_artifact": str(result.get("identity_artifact_path") or ""),
+            "raised_artifact": str(result.get("raised_artifact_path") or ""),
             "candidate_artifact": artifact_path,
             "result": str(Path(str(result.get("attempt_path") or "")) / "result.json"),
         },

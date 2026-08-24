@@ -40,7 +40,7 @@ def is_hotswap_candidate(candidate: dict[str, Any] | None) -> bool:
 
 
 def candidate_target(candidate: dict[str, Any]) -> str:
-    """Return the live code-object path used for deploy and attempt identity."""
+    """Return the live code-object path used for deployment and routing."""
     return str(candidate.get("install_target") or candidate.get("binary_artifact") or "").strip()
 
 

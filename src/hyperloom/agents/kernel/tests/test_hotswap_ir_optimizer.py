@@ -105,19 +105,19 @@ def _validated_workspace(tmp_path: Path, tools: dict[str, Path]) -> tuple[Path, 
         raiser_path=tools["raiser"],
         llvm_as_path=tools["llvm_as"],
     )
-    identity = hotswap_ir.rebuild_candidate(
+    raised = hotswap_ir.rebuild_candidate(
         workspace,
         opt_path=tools["opt"],
         llc_path=tools["llc"],
         linker_path=tools["linker"],
     )
-    hotswap_ir.record_identity_validation(
+    hotswap_ir.record_raised_validation(
         workspace,
-        build_key=identity["build_key"],
+        build_key=raised["build_key"],
         passed=True,
         evidence={"validator": "unit-test"},
     )
-    return workspace, identity
+    return workspace, raised
 
 
 class _FakeOptions:
@@ -154,7 +154,7 @@ def _fake_sdk(captured: dict[str, Any]) -> Any:
 @pytest.mark.asyncio
 async def test_run_attempt_isolates_model_edit_and_gates_promotion(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
-    workspace, identity = _validated_workspace(tmp_path, tools)
+    workspace, raised = _validated_workspace(tmp_path, tools)
     evaluator = _executable(
         tmp_path / "evaluate",
         """import json, sys
@@ -163,7 +163,7 @@ print(json.dumps({
     "correctness_passed": True,
     "engagement_passed": True,
     "original_us": 12.0,
-    "identity_us": 10.0,
+    "raised_us": 10.0,
     "candidate_us": 8.0,
 }))
 """,
@@ -172,7 +172,7 @@ print(json.dumps({
 
     result = await hotswap_ir_optimizer.run_optimization_attempt(
         workspace,
-        identity_build_key=identity["build_key"],
+        raised_build_key=raised["build_key"],
         opt_path=tools["opt"],
         llc_path=tools["llc"],
         linker_path=tools["linker"],
@@ -222,7 +222,7 @@ async def test_file_guard_denies_every_path_except_candidate(tmp_path: Path) -> 
 
 def test_evaluator_rejects_a_wrong_candidate_even_if_it_is_faster(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
-    workspace, identity = _validated_workspace(tmp_path, tools)
+    workspace, raised = _validated_workspace(tmp_path, tools)
     candidate = tmp_path / "candidate.ll"
     candidate.write_text(_IR + "\n; edit\n")
     build = hotswap_ir.rebuild_candidate(
@@ -238,7 +238,7 @@ def test_evaluator_rejects_a_wrong_candidate_even_if_it_is_faster(tmp_path: Path
 print(json.dumps({
     "correctness_passed": False,
     "engagement_passed": True,
-    "identity_us": 10.0,
+    "raised_us": 10.0,
     "candidate_us": 5.0,
 }))
 """,
@@ -246,19 +246,19 @@ print(json.dumps({
 
     result = hotswap_ir_optimizer.evaluate_attempt(
         workspace,
-        identity_build_key=identity["build_key"],
+        raised_build_key=raised["build_key"],
         candidate_build_key=build["build_key"],
         evaluator_argv=[str(evaluator)],
     )
 
     assert result["status"] == "rejected"
     assert result["promotable"] is False
-    assert result["faster_than_identity"] is True
+    assert result["faster_than_raised"] is True
 
 
 def test_evaluator_requires_candidate_to_beat_the_original_binary(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
-    workspace, identity = _validated_workspace(tmp_path, tools)
+    workspace, raised = _validated_workspace(tmp_path, tools)
     candidate = tmp_path / "candidate.ll"
     candidate.write_text(_IR + "\n; edit\n")
     build = hotswap_ir.rebuild_candidate(
@@ -275,7 +275,7 @@ print(json.dumps({
     "correctness_passed": True,
     "engagement_passed": True,
     "original_us": 8.0,
-    "identity_us": 12.0,
+    "raised_us": 12.0,
     "candidate_us": 10.0,
 }))
 """,
@@ -283,12 +283,12 @@ print(json.dumps({
 
     result = hotswap_ir_optimizer.evaluate_attempt(
         workspace,
-        identity_build_key=identity["build_key"],
+        raised_build_key=raised["build_key"],
         candidate_build_key=build["build_key"],
         evaluator_argv=[str(evaluator)],
     )
 
-    assert result["faster_than_identity"] is True
+    assert result["faster_than_raised"] is True
     assert result["faster_than_original"] is False
     assert result["promotable"] is False
 
@@ -302,13 +302,13 @@ async def test_prepare_validate_and_optimize_runs_the_complete_route(tmp_path: P
         tmp_path / "evaluate",
         """import json, sys
 assert len(sys.argv) == 4
-identity = sys.argv[2] == sys.argv[3]
+raised = sys.argv[2] == sys.argv[3]
 print(json.dumps({
     "correctness_passed": True,
     "engagement_passed": True,
     "original_us": 12.0,
-    "identity_us": 10.0,
-    "candidate_us": 10.0 if identity else 8.0,
+    "raised_us": 10.0,
+    "candidate_us": 10.0 if raised else 8.0,
 }))
 """,
     )
@@ -332,4 +332,4 @@ print(json.dumps({
     assert result["promotable"] is True
     assert result["artifact_kind"] == "amdgpu_code_object"
     assert Path(result["candidate_artifact_path"]).is_file()
-    assert result["identity_evaluation"]["correctness_passed"] is True
+    assert result["raised_evaluation"]["correctness_passed"] is True

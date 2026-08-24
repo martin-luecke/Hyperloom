@@ -39,7 +39,7 @@ ambiguous matches are rejected. Relative paths are resolved from the registry
 file's directory.
 
 The evaluator receives three paths appended to `evaluator_argv`: the original
-code object, the unchanged identity rebuild, and the edited candidate. It must
+code object, the unchanged HotSwap-raised baseline, and the edited candidate. It must
 launch the same kernel symbol with the original raw kernarg buffer and print a
 JSON object as its final JSON line:
 
@@ -48,7 +48,7 @@ JSON object as its final JSON line:
   "correctness_passed": true,
   "engagement_passed": true,
   "original_us": 10.0,
-  "identity_us": 10.2,
+  "raised_us": 10.2,
   "candidate_us": 9.5
 }
 ```

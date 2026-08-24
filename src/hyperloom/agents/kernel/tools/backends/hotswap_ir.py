@@ -100,7 +100,7 @@ def _run(
     return completed
 
 
-def _tool_identity(path: Path, *, timeout_seconds: int) -> dict[str, Any]:
+def _tool_info(path: Path, *, timeout_seconds: int) -> dict[str, Any]:
     completed = subprocess.run(  # nosec B603
         [str(path), "--version"],
         check=False,
@@ -115,8 +115,8 @@ def _tool_identity(path: Path, *, timeout_seconds: int) -> dict[str, Any]:
     }
 
 
-def _llvm_major(identity: dict[str, Any]) -> int | None:
-    version = str(identity.get("version") or "")
+def _llvm_major(tool: dict[str, Any]) -> int | None:
+    version = str(tool.get("version") or "")
     match = re.search(r"(?:LLVM version|LLD)\s+(\d+)", version)
     if match is None:
         match = re.search(r"\b(\d+)\.\d+(?:\.\d+)?\b", version)
@@ -287,8 +287,8 @@ def prepare_workspace(
                 "editable_ir": "candidate.ll",
             },
             "tools": {
-                "raiser": _tool_identity(raiser, timeout_seconds=timeout_seconds),
-                "llvm_as": _tool_identity(llvm_as, timeout_seconds=timeout_seconds),
+                "raiser": _tool_info(raiser, timeout_seconds=timeout_seconds),
+                "llvm_as": _tool_info(llvm_as, timeout_seconds=timeout_seconds),
             },
             "raise_command": [str(raiser), "baseline.co", *command[2:]],
             "baseline_ir_sha256": _sha256(baseline_path),
@@ -317,10 +317,10 @@ def _load_manifest(workspace: Path) -> dict[str, Any]:
     return manifest
 
 
-def _check_toolchain(identities: list[dict[str, Any]]) -> int | None:
-    majors = [_llvm_major(identity) for identity in identities]
+def _check_toolchain(tools: list[dict[str, Any]]) -> int | None:
+    majors = [_llvm_major(tool) for tool in tools]
     if any(major is None for major in majors):
-        unknown = [str(identity.get("path") or "") for identity, major in zip(identities, majors) if major is None]
+        unknown = [str(tool.get("path") or "") for tool, major in zip(tools, majors) if major is None]
         raise HotSwapIRError(f"could not determine LLVM major version for: {', '.join(unknown)}")
     known = {major for major in majors if major is not None}
     if len(known) > 1:
@@ -375,20 +375,20 @@ def _load_build(workspace: Path, build_key: str) -> dict[str, Any]:
     return result
 
 
-def _identity_validation_path(workspace: Path, pipeline_key: str) -> Path:
-    return workspace / "identity-validations" / f"{pipeline_key}.json"
+def _raised_validation_path(workspace: Path, pipeline_key: str) -> Path:
+    return workspace / "raised-validations" / f"{pipeline_key}.json"
 
 
-def _load_identity_validation(workspace: Path, pipeline_key: str) -> dict[str, Any] | None:
-    path = _identity_validation_path(workspace, pipeline_key)
+def _load_raised_validation(workspace: Path, pipeline_key: str) -> dict[str, Any] | None:
+    path = _raised_validation_path(workspace, pipeline_key)
     if not path.is_file():
         return None
     try:
         validation = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise HotSwapIRError(f"identity validation is invalid JSON: {path}") from exc
+        raise HotSwapIRError(f"raised-baseline validation is invalid JSON: {path}") from exc
     if validation.get("schema_version") != _SCHEMA_VERSION or validation.get("pipeline_key") != pipeline_key:
-        raise HotSwapIRError(f"unsupported identity validation: {path}")
+        raise HotSwapIRError(f"unsupported raised-baseline validation: {path}")
     return validation
 
 
@@ -430,19 +430,19 @@ def rebuild_candidate(
     opt = _resolve_executable(opt_path, "opt")
     llc = _resolve_executable(llc_path, "llc")
     linker = _resolve_executable(linker_path, "ld.lld")
-    identities = {
-        "llvm_as": _tool_identity(llvm_as, timeout_seconds=timeout_seconds),
-        "opt": _tool_identity(opt, timeout_seconds=timeout_seconds),
-        "llc": _tool_identity(llc, timeout_seconds=timeout_seconds),
-        "linker": _tool_identity(linker, timeout_seconds=timeout_seconds),
+    tool_info = {
+        "llvm_as": _tool_info(llvm_as, timeout_seconds=timeout_seconds),
+        "opt": _tool_info(opt, timeout_seconds=timeout_seconds),
+        "llc": _tool_info(llc, timeout_seconds=timeout_seconds),
+        "linker": _tool_info(linker, timeout_seconds=timeout_seconds),
     }
-    toolchain_major = _check_toolchain(list(identities.values()))
+    toolchain_major = _check_toolchain(list(tool_info.values()))
     pipeline = {
         "baseline_code_object_sha256": (manifest.get("input") or {}).get("sha256"),
         "baseline_ir_sha256": manifest["baseline_ir_sha256"],
         "source_isa": manifest["source_isa"],
         "opt_level": opt_level,
-        "tools": identities,
+        "tools": tool_info,
     }
     pipeline_key = _json_digest(pipeline)
     build_request = {
@@ -450,14 +450,14 @@ def rebuild_candidate(
         "pipeline_key": pipeline_key,
     }
     build_key = _json_digest(build_request)
-    identity_validation = _load_identity_validation(root, pipeline_key)
-    identity_validation_status = str(identity_validation.get("status")) if identity_validation else "not_run"
-    optimization_eligible = bool(identity_validation and identity_validation.get("status") == "identity_validated")
+    raised_validation = _load_raised_validation(root, pipeline_key)
+    raised_validation_status = str(raised_validation.get("status")) if raised_validation else "not_run"
+    optimization_eligible = bool(raised_validation and raised_validation.get("status") == "raised_validated")
     build_dir = root / "builds" / build_key
     result_path = build_dir / "build.json"
     if result_path.is_file():
         cached = _load_build(root, build_key)
-        cached["identity_validation_status"] = identity_validation_status
+        cached["raised_validation_status"] = raised_validation_status
         cached["optimization_eligible"] = optimization_eligible
         cached["cached"] = True
         return cached
@@ -547,9 +547,9 @@ def rebuild_candidate(
             "source_isa": manifest["source_isa"],
             "opt_level": opt_level,
             "abi": abi,
-            "is_identity_build": candidate_digest == manifest["baseline_ir_sha256"],
+            "is_raised_build": candidate_digest == manifest["baseline_ir_sha256"],
             "toolchain_major": toolchain_major,
-            "tools": identities,
+            "tools": tool_info,
             "commands": commands,
             "cached": False,
         }
@@ -561,12 +561,12 @@ def rebuild_candidate(
         raise
     return {
         **result,
-        "identity_validation_status": identity_validation_status,
+        "raised_validation_status": raised_validation_status,
         "optimization_eligible": optimization_eligible,
     }
 
 
-def record_identity_validation(
+def record_raised_validation(
     workspace: str | Path,
     *,
     build_key: str,
@@ -577,49 +577,49 @@ def record_identity_validation(
     root = Path(workspace).expanduser().resolve()
     manifest = _load_manifest(root)
     build = _load_build(root, build_key)
-    is_identity_build = build.get("candidate_ir_sha256") == manifest.get("baseline_ir_sha256")
-    if build.get("status") != "rebuilt" or not is_identity_build or not build.get("is_identity_build"):
-        raise HotSwapIRError("identity validation requires a rebuild of unchanged baseline IR")
+    is_raised_build = build.get("candidate_ir_sha256") == manifest.get("baseline_ir_sha256")
+    if build.get("status") != "rebuilt" or not is_raised_build or not build.get("is_raised_build"):
+        raise HotSwapIRError("raised-baseline validation requires a rebuild of unchanged baseline IR")
     if not isinstance(evidence, dict) or not evidence:
-        raise ValueError("identity validation evidence must be a non-empty JSON object")
+        raise ValueError("raised-baseline validation evidence must be a non-empty JSON object")
     try:
         json.dumps(evidence, sort_keys=True)
     except (TypeError, ValueError) as exc:
-        raise ValueError("identity validation evidence must be JSON-serializable") from exc
+        raise ValueError("raised-baseline validation evidence must be JSON-serializable") from exc
 
     pipeline_key = str(build["pipeline_key"])
     validation = {
         "schema_version": _SCHEMA_VERSION,
-        "status": "identity_validated" if passed else "identity_rejected",
+        "status": "raised_validated" if passed else "raised_rejected",
         "optimization_route": "hotswap_ir",
         "pipeline_key": pipeline_key,
-        "identity_build_key": build_key,
-        "identity_code_object_sha256": build["code_object_sha256"],
+        "raised_build_key": build_key,
+        "raised_code_object_sha256": build["code_object_sha256"],
         "evidence": evidence,
     }
-    destination = _identity_validation_path(root, pipeline_key)
-    existing = _load_identity_validation(root, pipeline_key)
+    destination = _raised_validation_path(root, pipeline_key)
+    existing = _load_raised_validation(root, pipeline_key)
     if existing is not None:
         if existing != validation:
-            raise HotSwapIRError(f"identity validation already recorded: {destination}")
+            raise HotSwapIRError(f"raised-baseline validation already recorded: {destination}")
         return {**existing, "validation_path": str(destination), "cached": True}
     _atomic_write_json(destination, validation)
     return {**validation, "validation_path": str(destination), "cached": False}
 
 
-def optimization_handoff(workspace: str | Path, *, identity_build_key: str) -> dict[str, Any]:
-    """Return editable IR only after its exact rebuild pipeline passes identity."""
+def optimization_handoff(workspace: str | Path, *, raised_build_key: str) -> dict[str, Any]:
+    """Return editable IR only after its raised baseline passes validation."""
     root = Path(workspace).expanduser().resolve()
     manifest = _load_manifest(root)
-    build = _load_build(root, identity_build_key)
-    is_identity_build = build.get("candidate_ir_sha256") == manifest.get("baseline_ir_sha256")
-    if build.get("status") != "rebuilt" or not is_identity_build or not build.get("is_identity_build"):
-        raise HotSwapIRIneligibleError("the selected build is not an unchanged IR identity rebuild")
-    validation = _load_identity_validation(root, str(build["pipeline_key"]))
+    build = _load_build(root, raised_build_key)
+    is_raised_build = build.get("candidate_ir_sha256") == manifest.get("baseline_ir_sha256")
+    if build.get("status") != "rebuilt" or not is_raised_build or not build.get("is_raised_build"):
+        raise HotSwapIRIneligibleError("the selected build is not the unchanged HotSwap-raised baseline")
+    validation = _load_raised_validation(root, str(build["pipeline_key"]))
     if validation is None:
-        raise HotSwapIRIneligibleError("identity validation has not been recorded")
-    if validation.get("status") != "identity_validated":
-        raise HotSwapIRIneligibleError("the unchanged IR round trip failed identity validation")
+        raise HotSwapIRIneligibleError("raised-baseline validation has not been recorded")
+    if validation.get("status") != "raised_validated":
+        raise HotSwapIRIneligibleError("the unchanged HotSwap-raised baseline failed validation")
 
     artifacts = manifest.get("artifacts") or {}
     baseline_path = root / str(artifacts.get("baseline_ir") or "")
@@ -630,7 +630,7 @@ def optimization_handoff(workspace: str | Path, *, identity_build_key: str) -> d
         raise HotSwapIRIneligibleError("candidate.ll must be unchanged when the optimization handoff is created")
     return {
         "schema_version": _SCHEMA_VERSION,
-        "status": "identity_validated",
+        "status": "raised_validated",
         "optimization_route": "hotswap_ir",
         "optimization_eligible": True,
         "kernel": manifest["kernel"],
@@ -638,10 +638,10 @@ def optimization_handoff(workspace: str | Path, *, identity_build_key: str) -> d
         "abi": manifest["abi"],
         "baseline_ir_path": str(baseline_path),
         "editable_ir_path": str(candidate_path),
-        "identity_code_object_path": build["artifact_path"],
-        "identity_build_key": identity_build_key,
+        "raised_code_object_path": build["artifact_path"],
+        "raised_build_key": raised_build_key,
         "pipeline_key": build["pipeline_key"],
-        "identity_validation_path": str(_identity_validation_path(root, str(build["pipeline_key"]))),
+        "raised_validation_path": str(_raised_validation_path(root, str(build["pipeline_key"]))),
     }
 
 
@@ -665,14 +665,14 @@ def _main(argv: list[str] | None = None) -> int:
     rebuild.add_argument("--candidate", default="")
     rebuild.add_argument("--opt-level", type=int, default=3)
     rebuild.add_argument("--timeout-seconds", type=int, default=_DEFAULT_TIMEOUT_SECONDS)
-    record = subparsers.add_parser("record-identity")
+    record = subparsers.add_parser("record-raised")
     record.add_argument("workspace")
     record.add_argument("--build-key", required=True)
     record.add_argument("--result", required=True, choices=("passed", "failed"))
     record.add_argument("--evidence-json", required=True)
     handoff = subparsers.add_parser("handoff")
     handoff.add_argument("workspace")
-    handoff.add_argument("--identity-build-key", required=True)
+    handoff.add_argument("--raised-build-key", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
@@ -696,16 +696,16 @@ def _main(argv: list[str] | None = None) -> int:
                 opt_level=args.opt_level,
                 timeout_seconds=args.timeout_seconds,
             )
-        elif args.command == "record-identity":
+        elif args.command == "record-raised":
             evidence = json.loads(Path(args.evidence_json).read_text(encoding="utf-8"))
-            result = record_identity_validation(
+            result = record_raised_validation(
                 args.workspace,
                 build_key=args.build_key,
                 passed=args.result == "passed",
                 evidence=evidence,
             )
         else:
-            result = optimization_handoff(args.workspace, identity_build_key=args.identity_build_key)
+            result = optimization_handoff(args.workspace, raised_build_key=args.raised_build_key)
     except (FileNotFoundError, json.JSONDecodeError, HotSwapIRError, ValueError) as exc:
         print(json.dumps({"status": "error", "error_type": type(exc).__name__, "error": str(exc)}, sort_keys=True))
         return 1
