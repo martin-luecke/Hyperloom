@@ -27,6 +27,7 @@ import os
 from typing import Any
 
 from hyperloom.common.env import env_bool
+from hyperloom.agents.kernel.tools._hotswap_registry import is_hotswap_candidate
 
 from ._recorder_trace import trace_recording_skipped
 from ..state.kernel_decision_settings import (
@@ -208,7 +209,11 @@ def _queue_kernel_keep(
             "created_at": str(entry.get("last_ts") or _now_iso()),
             "status": "pending",
             "correctness_source": str(entry.get("last_correctness_source") or ""),
-            "artifact_kind": str((entry.get("last_framework_applyback") or {}).get("artifact_kind") or ""),
+            "artifact_kind": str(
+                entry.get("last_artifact_kind")
+                or (entry.get("last_framework_applyback") or {}).get("artifact_kind")
+                or ""
+            ),
             "integration_validation_status": str(entry.get("last_integration_validation_status") or ""),
             "framework_applyback": dict(entry.get("last_framework_applyback") or {}),
         }
@@ -915,6 +920,7 @@ def record_kernel_opt(state, result: dict[str, Any]) -> None:
     entry["last_status"] = status
     entry["last_micro_speedup"] = micro_float
     entry["last_artifact_path"] = best_artifact_path
+    entry["last_artifact_kind"] = str(verification.get("artifact_kind") or "")
     entry["last_artifact_bundle"] = best_artifact_bundle
     entry["last_snapshot_dir"] = deploy_snapshot_dir
     entry["last_deploy_patch_path"] = deploy_patch_path
@@ -984,6 +990,7 @@ def record_kernel_opt(state, result: dict[str, Any]) -> None:
             "integration_validation_status": str(verification.get("integration_validation_status") or ""),
             "framework_applyback": dict(verification.get("framework_applyback") or {}),
             "best_artifact_path": best_artifact_path,
+            "artifact_kind": str(verification.get("artifact_kind") or ""),
             "best_artifact_bundle": best_artifact_bundle,
             "deploy_snapshot_dir": deploy_snapshot_dir,
             "deploy_patch_path": deploy_patch_path,
@@ -1447,7 +1454,7 @@ def untried_hot_reusable_kernels(
     for k in hot:
         if not isinstance(k, dict):
             continue
-        if k.get("reusable_native_kernel") is not True:
+        if k.get("reusable_native_kernel") is not True and not is_hotswap_candidate(k):
             continue
         if is_collective_candidate(k):
             continue

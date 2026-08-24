@@ -2350,6 +2350,118 @@ def apply_kernel_patch(
     return result
 
 
+def apply_binary_artifact(
+    *,
+    artifact_path: str | Path,
+    target_file: str | Path,
+    backup_root: str | Path,
+    kernel_id: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically install one validated AMDGPU code object with rollback data."""
+    if _is_multi_node():
+        return {
+            "status": "failed",
+            "error_class": "binary_multinode_not_supported",
+            "error": "HotSwap binary deployment is currently single-node only",
+        }
+    artifact_input = Path(artifact_path).expanduser()
+    target_input = Path(target_file).expanduser()
+    if artifact_input.is_symlink() or target_input.is_symlink():
+        return {"status": "failed", "error": "binary artifact and target must not be symlinks"}
+    artifact = artifact_input.resolve()
+    target = target_input.resolve()
+    if not artifact.is_file():
+        return {"status": "failed", "error": f"artifact_path does not exist: {artifact}"}
+    if not target.is_file():
+        return {"status": "failed", "error": f"target_file does not exist: {target}"}
+    if artifact == target:
+        return {"status": "failed", "error": "artifact_path and target_file must be different files"}
+    if artifact.suffix.lower() not in {".co", ".hsaco"} or target.suffix.lower() not in {".co", ".hsaco"}:
+        return {"status": "failed", "error": "binary deployment requires .co or .hsaco files"}
+    if not artifact.read_bytes().startswith(b"\x7fELF"):
+        return {"status": "failed", "error": f"artifact is not an ELF code object: {artifact}"}
+
+    backup_dir = _claim_backup_dir(Path(backup_root), kernel_id, target)
+    manifest_path = backup_dir / "manifest.json"
+    target_backup = _copy_to_backup(target, backup_dir, "artifacts")
+    manifest = {
+        "status": "prepared",
+        "kernel_id": kernel_id,
+        "artifact_kind": "amdgpu_code_object",
+        "patch_path": str(artifact),
+        "target_file": str(target),
+        "source_backup": {},
+        "artifacts": [target_backup],
+        "strategy": {
+            "compiled": True,
+            "root": str(target.parent),
+            "deploy_roots": [str(target.parent)],
+            "rebuild_modes": ["precompiled_binary"],
+            "jit_build_dirs": [],
+        },
+        "created_at": utc_now(),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if dry_run:
+        return {
+            "status": "ok",
+            "dry_run": True,
+            "manifest_path": str(manifest_path),
+            "target_file": str(target),
+        }
+
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.hotswap-", dir=target.parent)
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        shutil.copy2(artifact, temporary)
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except Exception as exc:  # noqa: BLE001
+        temporary.unlink(missing_ok=True)
+        restore_error = ""
+        try:
+            shutil.copy2(target_backup["backup_path"], target)
+        except OSError as restore_exc:
+            restore_error = str(restore_exc)
+        manifest["status"] = "failed_reverted" if not restore_error else "recovery_required"
+        manifest["error"] = str(exc)
+        if restore_error:
+            manifest["restore_error"] = restore_error
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return {
+            "status": "failed",
+            "error_class": "binary_install_failed" if not restore_error else "binary_restore_failed",
+            "error": (
+                f"binary artifact install failed and was reverted: {exc}"
+                if not restore_error
+                else f"binary artifact install failed: {exc}; restore failed: {restore_error}"
+            ),
+            "manifest_path": str(manifest_path),
+        }
+
+    manifest["status"] = "applied"
+    manifest["applied_at"] = utc_now()
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {
+        "status": "ok",
+        "manifest_path": str(manifest_path),
+        "target_file": str(target),
+        "backup_dir": str(backup_dir),
+        "compiled": True,
+        "artifact_count": 1,
+        "artifact_kind": "amdgpu_code_object",
+        "rebuild": {"status": "skipped", "reason": "precompiled binary artifact"},
+    }
+
+
 def _apply_kernel_patch_snapshot(
     *,
     patch_path: str | Path,

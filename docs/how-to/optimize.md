@@ -72,6 +72,10 @@ completes. Under the hood it walks the phase chain
 [Hyperloom optimization loop](../conceptual/optimization-loop.md) for what
 happens in each phase.
 
+For the experimental path that raises and optimizes registered AMDGPU code
+objects without reusable source, see
+[Optimize an AMDGPU binary with HotSwap IR](optimize-amdgpu-binaries-with-hotswap.md).
+
 ## Resume an interrupted session
 
 Paste this prompt into the Claude Chat to resume an existing session:

@@ -33,6 +33,12 @@ from typing import Any, Awaitable, Callable, Mapping
 from hyperloom.agents.kernel.tools._capture_shapes import (
     is_capture_fragment as _shared_is_capture_fragment,
 )
+from hyperloom.agents.kernel.tools._hotswap_registry import (
+    ARTIFACT_KIND as _HOTSWAP_ARTIFACT_KIND,
+    candidate_target as _hotswap_candidate_target,
+    enrich_candidates as _enrich_hotswap_candidates,
+    is_hotswap_candidate as _is_hotswap_candidate,
+)
 from hyperloom.common import codex_session, llm_config
 from hyperloom.common.env import env_bool, forge_explicitly_enabled, is_truthy
 from hyperloom.common.git_safety import safe_directory_args
@@ -809,6 +815,25 @@ def _enrich_candidates_artifact(
     if metadata:
         _enrich_candidate_runtime_metadata(data.get("hot_kernels"), metadata)
         _enrich_candidate_runtime_metadata(data.get("hot_kernels_top15"), metadata)
+    for key in ("hot_kernels", "hot_kernels_top15"):
+        candidates = data.get(key)
+        if isinstance(candidates, list):
+            _enrich_hotswap_candidates(candidates)
+    hot_kernels = data.get("hot_kernels")
+    if isinstance(hot_kernels, list):
+        data["routable_kernels"] = [
+            candidate
+            for candidate in hot_kernels
+            if isinstance(candidate, dict)
+            and (candidate.get("reusable_native_kernel") is True or _is_hotswap_candidate(candidate))
+        ]
+        data["skipped_kernels"] = [
+            candidate
+            for candidate in hot_kernels
+            if isinstance(candidate, dict)
+            and candidate.get("reusable_native_kernel") is not True
+            and not _is_hotswap_candidate(candidate)
+        ]
     if trace_report_path:
         data.setdefault("trace_report_path", trace_report_path)
         artifact_paths = data.setdefault("artifact_paths", {})
@@ -844,6 +869,22 @@ def _validate_reusable_native_kernel(payload: dict) -> HandlerResult | None:
     candidate = _load_candidate_metadata(payload)
     kernel_id = str(payload.get("kernel_id") or "")
     name = str(candidate.get("name") or payload.get("kernel_name") or kernel_id)
+    if _is_hotswap_candidate(candidate):
+        binary_artifact = str(candidate.get("binary_artifact") or "")
+        install_target = _hotswap_candidate_target(candidate)
+        if not Path(binary_artifact).is_file() or not Path(install_target).is_file():
+            return {
+                "status": "failed",
+                "error_class": "missing_binary_artifact",
+                "error": "HotSwap candidate code object or install target does not exist",
+                "kernel_id": kernel_id,
+                "kernel_name": name,
+                "binary_artifact": binary_artifact,
+                "install_target": install_target,
+            }
+        payload.setdefault("optimization_route", "hotswap_ir")
+        payload.setdefault("artifact_kind", _HOTSWAP_ARTIFACT_KIND)
+        return None
     source_file = str(payload.get("source_file") or candidate.get("source_file") or "")
     reusable = candidate.get("reusable_native_kernel")
     if reusable is False:
@@ -1076,6 +1117,14 @@ def _maybe_apply_kernel_patch(
     kid = str(kernel_id or payload.get("kernel_id") or "")
     backup_root = payload.get("backup_root") or (patches_dir(session_dir, kid or "anon") / "backup")
     tool = _load_apply_tool()
+    if str(payload.get("artifact_kind") or "") == _HOTSWAP_ARTIFACT_KIND:
+        return tool.apply_binary_artifact(
+            artifact_path=patch_path,
+            target_file=target_file,
+            backup_root=backup_root,
+            kernel_id=kid,
+            dry_run=bool(payload.get("dry_run_patch", False)),
+        )
     # Snapshot mode: a snapshot dir of byte-exact final files lands atomically.
     snapshot_dir = str(payload.get("snapshot_dir") or "").strip() or None
     repo_root = str(payload.get("kernel_repo") or payload.get("repo") or "").strip() or None
@@ -1410,7 +1459,16 @@ def _fill_integrate_defaults_from_state(
 
 def _fill_integrate_snapshot_from_bundle(resolved: dict, bundle: Any) -> None:
     """Backfill integrate inputs from a recorded multi-file artifact bundle."""
-    if not isinstance(bundle, dict) or bundle.get("type") != "patch_snapshot":
+    if not isinstance(bundle, dict):
+        return
+    if bundle.get("type") == "binary_artifact":
+        if not resolved.get("patch_path") and bundle.get("artifact_path"):
+            resolved["patch_path"] = str(bundle["artifact_path"])
+        if not resolved.get("target_file") and bundle.get("install_target"):
+            resolved["target_file"] = str(bundle["install_target"])
+        resolved.setdefault("artifact_kind", _HOTSWAP_ARTIFACT_KIND)
+        return
+    if bundle.get("type") != "patch_snapshot":
         return
     if not resolved.get("snapshot_dir") and bundle.get("snapshot_dir"):
         resolved["snapshot_dir"] = str(bundle["snapshot_dir"])
@@ -1537,6 +1595,8 @@ def _resolve_integrate_payload(payload: dict, *, session_dir: Path) -> tuple[dic
             framework_applyback=last_kernel.get("framework_applyback"),
             integration_validation_status=last_kernel.get("integration_validation_status"),
         )
+        if not resolved.get("artifact_kind") and last_kernel.get("artifact_kind"):
+            resolved["artifact_kind"] = str(last_kernel["artifact_kind"])
 
     # Multi-KEEP queue fallback: pull patch_path/source_file from the per-kernel
     # ledger for KEEPs other than the strongest pending one.
@@ -5559,6 +5619,10 @@ async def trace_analyze_handler(
         )
 
         _enrich_candidate_runtime_metadata(result.get("hot_kernels"), metadata)
+        for key in ("hot_kernels", "hot_kernels_top15"):
+            candidates = result.get(key)
+            if isinstance(candidates, list):
+                _enrich_hotswap_candidates(candidates)
         candidates_path = result.get("candidates_path")
         if isinstance(candidates_path, str):
             _enrich_candidates_artifact(
@@ -5881,6 +5945,13 @@ def _backend_order(payload: dict) -> list[str]:
     return ["forge"] if order == ["forge"] else []
 
 
+def _backend_order_for_candidate(payload: dict, candidate: dict[str, Any]) -> list[str]:
+    """Select the binary route before applying the source-backend policy."""
+    if _is_hotswap_candidate(candidate):
+        return ["hotswap_ir"]
+    return _backend_order(payload)
+
+
 def _in_flight_kernel_ids(session_dir: Path) -> set[str]:
     """Scan the kernel-agent run dir for ``state=running`` status files, so :func:`_batch_kernel_candidates` skips kernels still in flight from a prior batch.
 
@@ -6021,8 +6092,9 @@ def _resolve_candidate_id(
         cand
         for cand in candidates
         if str(cand.get("name") or "") == req
-        and cand.get("reusable_native_kernel") is not False
-        and cand.get("source_file")
+        and (
+            (cand.get("reusable_native_kernel") is not False and cand.get("source_file")) or _is_hotswap_candidate(cand)
+        )
     ]
     if len(name_matches) == 1:
         return str(name_matches[0].get("kernel_id") or "")
@@ -6185,6 +6257,13 @@ def _batch_kernel_candidates(
     kernels = data.get("hot_kernels") or data.get("hot_kernels_top15") or []
     if not isinstance(kernels, list):
         return []
+    requested_route = str(payload.get("optimization_route") or "").strip()
+    if requested_route:
+        kernels = [
+            kernel
+            for kernel in kernels
+            if isinstance(kernel, dict) and str(kernel.get("optimization_route") or "") == requested_route
+        ]
     # Drop geometry-only kernels (bypass path tags shape_dispatchable=False) up
     # front so both the grouped and legacy passes agree: they resolve a source
     # yet fail the kernel-opt gate on untrusted shape provenance. Absent field
@@ -6426,13 +6505,15 @@ def _batch_kernel_candidates(
             continue
         if kernel_id in grouped_kernel_ids:
             continue
-        if reusable_id_set and kernel_id not in reusable_id_set:
+        hotswap_candidate = _is_hotswap_candidate(item)
+        if reusable_id_set and kernel_id not in reusable_id_set and not hotswap_candidate:
             continue
-        if item.get("reusable_native_kernel") is not True:
+        if item.get("reusable_native_kernel") is not True and not hotswap_candidate:
             continue
-        if not item.get("source_file"):
+        route_target = _hotswap_candidate_target(item) if hotswap_candidate else str(item.get("source_file") or "")
+        if not route_target:
             continue
-        if not _is_live(kernel_id, str(item.get("source_file") or "")):
+        if not _is_live(kernel_id, route_target):
             skipped[kernel_id] = "not_live"
             continue
         try:
@@ -6447,7 +6528,7 @@ def _batch_kernel_candidates(
         by_source: dict[str, list[tuple[str, dict[str, Any], float]]] = {}
         order: list[str] = []
         for kid, item, row_pct in legacy_eligible:
-            src = str(item.get("source_file") or "")
+            src = _hotswap_candidate_target(item) if _is_hotswap_candidate(item) else str(item.get("source_file") or "")
             if src not in by_source:
                 by_source[src] = []
                 order.append(src)
@@ -6569,7 +6650,8 @@ async def _run_backend_ladder(
         child["kernel_id"] = kernel_id
         child["backends"] = backend
         child["candidate"] = candidate
-        child.setdefault("source_file", candidate.get("source_file"))
+        if not _is_hotswap_candidate(candidate):
+            child.setdefault("source_file", candidate.get("source_file"))
         result = await _run_optimization_single(
             child,
             session_dir=session_dir,
@@ -6662,7 +6744,7 @@ async def _run_kernel_backend_sequence(
         The strongest ``HandlerResult`` produced.
     """
     kernel_id = str(candidate.get("kernel_id") or base_payload.get("kernel_id") or "")
-    order = _backend_order(base_payload)
+    order = _backend_order_for_candidate(base_payload, candidate)
 
     # Bound the backend to one wall-clock budget so a hang cannot overshoot
     # the KERNEL-phase cap.
@@ -6724,7 +6806,7 @@ async def _run_optimization_batch(
     max_parallel = max(1, max_parallel)
     # Forge edits framework sources in-place; concurrent kernels could race the
     # per-repo lock, so keep the batch serial whenever forge is in the ladder.
-    if "forge" in _backend_order(payload):
+    if "forge" in _backend_order(payload) or any(_is_hotswap_candidate(candidate) for candidate in candidates):
         max_parallel = 1
     # parallel_backends is off by default; it only matters when explicit
     # per-kernel forge mode is enabled.
@@ -6928,6 +7010,8 @@ async def _run_optimization_single(
                 exc,
             )
     backends_arg = _backends_cli_arg(payload.get("backends"))
+    if isinstance(candidate_payload, dict) and _is_hotswap_candidate(candidate_payload):
+        backends_arg = "hotswap_ir"
     if backends_arg:
         cmd += ["--backends", backends_arg]
     if payload.get("source_file"):
@@ -7997,8 +8081,8 @@ async def integrate_handler(
     # end-to-end evidence it will ever get.
     # Anything other than a recorded pass still owes the verdict, so an absent or
     # unrecognised status keeps the gate armed rather than disarming it.
-    applyback_pending = (
-        str(payload.get("artifact_kind") or "") == _FRAMEWORK_APPLYBACK_ARTIFACT_KIND
+    integration_accuracy_pending = (
+        str(payload.get("artifact_kind") or "") in {_FRAMEWORK_APPLYBACK_ARTIFACT_KIND, _HOTSWAP_ARTIFACT_KIND}
         and str(payload.get("integration_validation_status") or "") != "passed"
     )
     accuracy_gate: dict[str, Any] | None = None
@@ -8007,7 +8091,7 @@ async def integrate_handler(
             bench_result,
             session_dir=session_dir,
             workspace=workspace,
-            strict=applyback_pending,
+            strict=integration_accuracy_pending,
             server_args=extra_args,
         )
         if accuracy_gate["blocked"]:
@@ -8042,7 +8126,7 @@ async def integrate_handler(
     source_import_confirmed: bool | None = None
     source_import_evidence: dict[str, bool | None] = {}
     source_not_imported_downgrade = False
-    if _honest_flag("HL_CONFIRM_SOURCE_IMPORTED"):
+    if _honest_flag("HL_CONFIRM_SOURCE_IMPORTED") and str(payload.get("artifact_kind") or "") != _HOTSWAP_ARTIFACT_KIND:
         # Grade the whole write set; the single target is the fallback for a
         # patch whose bundle declared none.
         _written = [str(path) for path in (payload.get("patch_write_paths") or []) if str(path or "").strip()]
@@ -8131,8 +8215,8 @@ async def integrate_handler(
             result["decision_reason"] = (
                 "accuracy_regression" if accuracy_gate["accuracy_pass"] is False else "accuracy_evidence_missing"
             )
-    if applyback_pending:
-        result["artifact_kind"] = _FRAMEWORK_APPLYBACK_ARTIFACT_KIND
+    if integration_accuracy_pending:
+        result["artifact_kind"] = str(payload.get("artifact_kind") or "")
         # Only a KEEP settles the outstanding verdict. A non-KEEP is left
         # unstamped: the attempt ledger already distinguishes a rejection from a
         # retryable fault, and this field must not blur the two.

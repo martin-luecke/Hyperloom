@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import os
@@ -36,6 +37,8 @@ from _invocation_spec import (  # noqa: E402
     invocation_spec_filename,
     write_invocation_spec,
 )
+from _hotswap_registry import ARTIFACT_KIND as HOTSWAP_ARTIFACT_KIND  # noqa: E402
+from _hotswap_registry import candidate_target, is_hotswap_candidate  # noqa: E402
 from _paths import workspace_root  # noqa: E402
 from _task_group_contract import task_group_shape_cases  # noqa: E402
 
@@ -215,8 +218,10 @@ def find_candidate(candidates: list[dict[str, Any]], kernel_id: str) -> dict[str
         candidate
         for candidate in candidates
         if candidate.get("name") == kernel_id
-        and candidate.get("reusable_native_kernel") is not False
-        and candidate.get("source_file")
+        and (
+            (candidate.get("reusable_native_kernel") is not False and candidate.get("source_file"))
+            or is_hotswap_candidate(candidate)
+        )
     ]
     if len(name_matches) == 1:
         return name_matches[0]
@@ -437,7 +442,7 @@ def parse_backends(backends: str) -> list[str]:
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1].replace("'", "").replace('"', "")
     parsed = [b.strip().lower() for b in raw.split(",") if b.strip()]
-    allowed = {"forge"}
+    allowed = {"forge", "hotswap_ir"}
     invalid = [b for b in parsed if b not in allowed]
     if invalid:
         raise ValueError(f"unsupported backend(s): {', '.join(invalid)} (allowed: {sorted(allowed)})")
@@ -462,6 +467,15 @@ def choose_backends(args: argparse.Namespace, candidate: dict[str, Any]) -> tupl
             notes dict describing the selection (benchmark availability, etc.).
     """
     from hyperloom.common.env import forge_explicitly_enabled
+
+    if is_hotswap_candidate(candidate):
+        requested = parse_backends(args.backends)
+        if requested and requested != ["hotswap_ir"]:
+            raise ValueError("HotSwap candidates require the hotswap_ir backend")
+        return ["hotswap_ir"], {
+            "user_specified_backends": bool(requested),
+            "benchmark_available": True,
+        }
 
     forge_enabled = forge_explicitly_enabled()
     user_backends = parse_backends(args.backends) if forge_enabled else []
@@ -2048,6 +2062,140 @@ def invoke_backend(
             _git_checkout_fallback(kernel_repo, log_path)
 
 
+def _hotswap_toolchain() -> dict[str, str]:
+    """Resolve the HotSwap raiser and matching LLVM command-line tools."""
+    raiser = os.environ.get("HYPERLOOM_HOTSWAP_RAISER", "").strip()
+    inferred_bin: Path | None = None
+    if raiser:
+        raiser_path = Path(raiser).expanduser()
+        if len(raiser_path.parents) > 3:
+            candidate = raiser_path.parents[3] / "bin"
+            if candidate.is_dir():
+                inferred_bin = candidate
+
+    def _tool(env_name: str, command: str) -> str:
+        configured = os.environ.get(env_name, "").strip()
+        if configured:
+            return configured
+        inferred = inferred_bin / command if inferred_bin is not None else None
+        return str(inferred) if inferred is not None and inferred.exists() else command
+
+    return {
+        "raiser": raiser,
+        "llvm_as": _tool("HYPERLOOM_HOTSWAP_LLVM_AS", "llvm-as"),
+        "opt": _tool("HYPERLOOM_HOTSWAP_OPT", "opt"),
+        "llc": _tool("HYPERLOOM_HOTSWAP_LLC", "llc"),
+        "linker": _tool("HYPERLOOM_HOTSWAP_LINKER", "ld.lld"),
+    }
+
+
+def _run_hotswap_ir_attempt(
+    *,
+    args: argparse.Namespace,
+    candidate: dict[str, Any],
+    run_dir: Path,
+    log_path: Path,
+) -> dict[str, Any]:
+    """Run one complete HotSwap IR attempt and normalize its result."""
+    attempt_id = f"hotswap_ir-{uuid.uuid4().hex[:8]}"
+    started = time.time()
+    append_log(log_path, f"[attempt {attempt_id}] backend=hotswap_ir")
+    if args.dry_run:
+        return {
+            "attempt_id": attempt_id,
+            "backend": "hotswap_ir",
+            "status": "skipped",
+            "returncode": 0,
+            "skipped": True,
+            "elapsed_s": 0.0,
+            "stdout_tail": "[dry-run] HotSwap IR execution skipped",
+            "created_at": utc_now(),
+            "backend_paths": {},
+        }
+
+    backend = _import_backend("hotswap_ir_optimizer")
+    workspace = run_dir / "hotswap_ir" / attempt_id
+    timeout_s = max(60, int(float(getattr(args, "budget_minutes", 60) or 60) * 60))
+    try:
+        result = asyncio.run(
+            backend.prepare_validate_and_optimize_binary(
+                candidate,
+                workspace=workspace,
+                tools=_hotswap_toolchain(),
+                model=os.environ.get("HYPERLOOM_HOTSWAP_MODEL", "").strip() or None,
+                attempt_name="opus-edit",
+                timeout_seconds=timeout_s,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        append_log(log_path, f"[hotswap_ir] {type(exc).__name__}: {exc}")
+        return {
+            "attempt_id": attempt_id,
+            "backend": "hotswap_ir",
+            "status": "failed",
+            "error_type": type(exc).__name__,
+            "returncode": 1,
+            "elapsed_s": round(time.time() - started, 3),
+            "stdout_tail": str(exc)[-4000:],
+            "created_at": utc_now(),
+            "backend_paths": {"hotswap_workspace": str(workspace)},
+        }
+
+    evaluation = dict(result.get("evaluation") or {})
+    timing = dict(evaluation.get("evaluator") or {})
+    original_us = timing.get("original_us")
+    identity_us = timing.get("identity_us")
+    candidate_us = timing.get("candidate_us")
+    speedup = 0.0
+    if (
+        isinstance(original_us, (int, float))
+        and isinstance(candidate_us, (int, float))
+        and original_us > 0
+        and candidate_us > 0
+    ):
+        speedup = float(original_us) / float(candidate_us)
+    artifact_path = str(result.get("candidate_artifact_path") or "")
+    install_target = candidate_target(candidate)
+    artifact_bundle = {
+        "type": "binary_artifact",
+        "artifact_kind": HOTSWAP_ARTIFACT_KIND,
+        "artifact_path": artifact_path,
+        "install_target": install_target,
+        "binary_artifact": str(candidate.get("binary_artifact") or ""),
+        "kernel_symbol": str(candidate.get("kernel_symbol") or ""),
+        "source_isa": str(candidate.get("source_isa") or ""),
+        "candidate_ir": str(result.get("candidate_ir_archive") or ""),
+        "workspace": str(result.get("workspace") or workspace),
+    }
+    return {
+        "attempt_id": attempt_id,
+        "backend": "hotswap_ir",
+        "status": "completed",
+        "returncode": 0,
+        "promotable": bool(result.get("promotable")),
+        "correctness_passed": evaluation.get("correctness_passed") is True,
+        "engagement_passed": evaluation.get("engagement_passed") is True,
+        "micro_speedup": speedup,
+        "original_us": original_us,
+        "identity_us": identity_us,
+        "candidate_us": candidate_us,
+        "candidate_artifact_path": artifact_path,
+        "artifact_kind": HOTSWAP_ARTIFACT_KIND,
+        "artifact_bundle": artifact_bundle,
+        "elapsed_s": round(time.time() - started, 3),
+        "optimized_path": artifact_path,
+        "stdout_tail": json.dumps(evaluation, sort_keys=True)[-4000:],
+        "created_at": utc_now(),
+        "backend_paths": {
+            "hotswap_workspace": str(result.get("workspace") or workspace),
+            "candidate_ir": str(result.get("candidate_ir_archive") or ""),
+            "identity_artifact": str(result.get("identity_artifact_path") or ""),
+            "candidate_artifact": artifact_path,
+            "result": str(Path(str(result.get("attempt_path") or "")) / "result.json"),
+        },
+    }
+
+
 def run_attempt(
     backend: str,
     *,
@@ -2073,6 +2221,14 @@ def run_attempt(
         dict[str, Any]: An attempt record (id, backend, status, returncode,
             elapsed, optimized_path, backend_paths, stdout tail, etc.).
     """
+    if backend == "hotswap_ir":
+        return _run_hotswap_ir_attempt(
+            args=args,
+            candidate=candidate,
+            run_dir=run_dir,
+            log_path=log_path,
+        )
+
     attempt_id = f"{backend}-{uuid.uuid4().hex[:8]}"
     prompt_dir = run_dir / "prompts"
     prompt_dir.mkdir(parents=True, exist_ok=True)
@@ -3073,8 +3229,18 @@ def build_verification(
         report = bp.get("partial_report") or bp.get("report") or ""
         sp = None
         is_forge = a.get("backend") == "forge"
+        is_hotswap = a.get("backend") == "hotswap_ir"
         speedup_source = "report_scan"
-        if is_forge:
+        if is_hotswap:
+            try:
+                candidate_speedup = float(a.get("micro_speedup"))
+                if a.get("promotable") is True and math.isfinite(candidate_speedup) and candidate_speedup > 1.0:
+                    sp = candidate_speedup
+            except (TypeError, ValueError):
+                sp = None
+            if sp is not None:
+                speedup_source = "hotswap_original_comparison"
+        elif is_forge:
             try:
                 candidate_speedup = float(a.get("mean_case_speedup"))
                 if a.get("total_improved") is True and math.isfinite(candidate_speedup) and candidate_speedup > 1.0:
@@ -3098,7 +3264,7 @@ def build_verification(
                     speedup_source = "structured_timing_result"
             except (TypeError, ValueError):
                 sp = None
-        if sp is None and not is_forge:
+        if sp is None and not is_forge and not is_hotswap:
             sp = _extract_speedup_from_report(report)
             speedup_source = "report_scan"
         if sp is not None:
@@ -3114,19 +3280,28 @@ def build_verification(
     artifact_source = "missing"
     artifact_error = "no usable backend attempt"
     if best is not None:
-        target_file = str(getattr(args, "source_file", "") or "")
-        # kernel_repo lets worktree recovery map absolute source to GEAK's relative path.
-        kernel_repo = str(getattr(args, "kernel_repo", "") or getattr(args, "repo", "") or "")
-        run_dir = None
-        optimized_path = best.get("optimized_path")
-        if optimized_path:
-            run_dir = Path(optimized_path).parent
-        best_artifact_path, artifact_source, artifact_error = _select_source_artifact(
-            best,
-            target_file=target_file,
-            run_dir=run_dir,
-            kernel_repo=kernel_repo,
-        )
+        if best.get("backend") == "hotswap_ir":
+            candidate_artifact = Path(str(best.get("candidate_artifact_path") or ""))
+            if candidate_artifact.is_file() and candidate_artifact.suffix.lower() in {".co", ".hsaco"}:
+                best_artifact_path = str(candidate_artifact)
+                artifact_source = "hotswap_rebuild"
+                artifact_error = ""
+            else:
+                artifact_error = f"HotSwap candidate code object is missing: {candidate_artifact}"
+        else:
+            target_file = str(getattr(args, "source_file", "") or "")
+            # kernel_repo lets worktree recovery map absolute source to GEAK's relative path.
+            kernel_repo = str(getattr(args, "kernel_repo", "") or getattr(args, "repo", "") or "")
+            run_dir = None
+            optimized_path = best.get("optimized_path")
+            if optimized_path:
+                run_dir = Path(optimized_path).parent
+            best_artifact_path, artifact_source, artifact_error = _select_source_artifact(
+                best,
+                target_file=target_file,
+                run_dir=run_dir,
+                kernel_repo=kernel_repo,
+            )
     artifact_valid = bool(best_artifact_path)
 
     # When the winning attempt produced a unified diff, stage byte-exact final
@@ -3136,6 +3311,8 @@ def build_verification(
     deploy_repo_root = ""
     best_artifact_bundle: dict[str, Any] = {}
     if best is not None and artifact_valid:
+        if best.get("backend") == "hotswap_ir":
+            best_artifact_bundle = dict(best.get("artifact_bundle") or {})
         bp = best.get("backend_paths") or {}
         winning_patch = ""
         for key in ("forge_patch", "patch", "partial_report", "report"):
@@ -3143,7 +3320,7 @@ def build_verification(
             if cand.endswith((".patch", ".diff")):
                 winning_patch = cand
                 break
-        if winning_patch and Path(winning_patch).is_file():
+        if best.get("backend") != "hotswap_ir" and winning_patch and Path(winning_patch).is_file():
             snap_out = (run_dir or Path(winning_patch).parent) / f"{best.get('attempt_id', 'attempt')}_deploy_snapshot"
             deploy_patch = prepare_deploy_patch(
                 winning_patch,
@@ -3208,6 +3385,9 @@ def build_verification(
     applyback = dict((best or {}).get("flydsl_applyback") or {})
     correctness_signal = getattr(args, "correctness_passed", None)
     correctness_source = "cli_override" if correctness_signal is not None else "missing"
+    if correctness_signal is None and best is not None and best.get("backend") == "hotswap_ir":
+        correctness_signal = best.get("correctness_passed") is True
+        correctness_source = "hotswap_evaluator"
     # Read ahead of the report scan: the validated manifest is stronger evidence
     # than prose, and would otherwise be overwritten by it.
     if correctness_signal is None and applyback.get("reference_correctness_passed") is True:
@@ -3248,7 +3428,12 @@ def build_verification(
         "e2e_gain_pct": e2e_gain_pct,
         "accuracy_passed": accuracy_passed,
         "verification_status": "complete" if correctness_passed and e2e_gain_pct is not None else "deferred",
-        "integration_validation_status": str(applyback.get("integration_validation_status") or ""),
+        "integration_validation_status": (
+            "pending"
+            if best is not None and best.get("backend") == "hotswap_ir"
+            else str(applyback.get("integration_validation_status") or "")
+        ),
+        "artifact_kind": str((best or {}).get("artifact_kind") or ""),
         "framework_applyback": _framework_applyback_evidence(applyback),
         "best_attempt_id": best["attempt_id"] if best else "",
         "best_backend": best["backend"] if best else "",
@@ -3442,7 +3627,10 @@ def main() -> int:
                 )
             )
             return 0
-        if candidate.get("reusable_native_kernel") is False or not candidate.get("source_file"):
+        hotswap_candidate = is_hotswap_candidate(candidate)
+        if not hotswap_candidate and (
+            candidate.get("reusable_native_kernel") is False or not candidate.get("source_file")
+        ):
             reason = (
                 candidate.get("skip_reason")
                 or candidate.get("optimization_notes")
@@ -3497,12 +3685,14 @@ def main() -> int:
             )
             return 0
         # TraceLens is source of truth; overrides a disagreeing LLM path.
-        resolved_source = _resolve_source_file(args.source_file, candidate, args.kernel_id, log_path)
+        resolved_source = (
+            "" if hotswap_candidate else _resolve_source_file(args.source_file, candidate, args.kernel_id, log_path)
+        )
         args.source_file = resolved_source
         # Forward the candidate's repo root for worktree artifact recovery.
         if not getattr(args, "kernel_repo", None):
             args.kernel_repo = str(candidate.get("kernel_repo") or "")
-        if not args.dry_run and not resolved_source:
+        if not args.dry_run and not resolved_source and not hotswap_candidate:
             raise RuntimeError(
                 f"source file not resolved for kernel {args.kernel_id}; "
                 "skipping backend dispatch (no fabricated source allowed)"
@@ -3554,6 +3744,8 @@ def main() -> int:
             "run_id": run_id,
             "kernel_id": args.kernel_id,
             "source_file": resolved_source,
+            "optimization_route": candidate.get("optimization_route") or "source",
+            "artifact_kind": verification.get("artifact_kind", ""),
             "best_artifact_path": verification.get("best_artifact_path", ""),
             "selected_backends": selected_backends,
             "backend_selection": backend_notes,

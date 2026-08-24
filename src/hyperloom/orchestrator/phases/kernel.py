@@ -425,8 +425,11 @@ class KernelPhase(PhaseHandler):
             return
         if geak_enabled:
             # GEAK owns the whole KERNEL_AGENT phase: one in-process e2e run
-            # seeded with the EXPLORE best config, then hand straight to SWEEP.
+            # seeded with the EXPLORE best config. Registered binary kernels use
+            # their separate HotSwap IR lane afterward.
             await self._run_geak_kernel_phase(from_phase=from_phase)
+            if self._should_run_hotswap_ir():
+                await self._run_kernel_opt_after_gemm(optimization_route="hotswap_ir")
             return
         if not self._gemm_tuning_required_before_kernel_opt():
             await self._maybe_reprofile_for_kernel()
@@ -3356,24 +3359,39 @@ class KernelPhase(PhaseHandler):
             return False
         return bool(self.shared_state.untried_hot_reusable_kernels())
 
-    async def _run_kernel_opt_after_gemm(self) -> None:
+    def _should_run_hotswap_ir(self) -> bool:
+        """Return whether a registered binary candidate still needs an attempt."""
+        from hyperloom.agents.kernel.tools._hotswap_registry import is_hotswap_candidate
+
+        pending = set(self.shared_state.untried_hot_reusable_kernels())
+        analysis = self.shared_state.last_trace_analyze or {}
+        hot = analysis.get("hot_kernels_top15") or analysis.get("hot_kernels") or []
+        return any(
+            isinstance(candidate, dict)
+            and str(candidate.get("kernel_id") or "") in pending
+            and is_hotswap_candidate(candidate)
+            for candidate in hot
+        )
+
+    async def _run_kernel_opt_after_gemm(self, *, optimization_route: str = "") -> None:
         """Run the source-level kernel optimization batch after GEMM tuning."""
         cached = self.shared_state.last_trace_analyze or {}
         candidates_path = str(cached.get("candidates_path") or "")
         if not candidates_path:
             log.info("KERNEL entry: skip kernel_opt after GEMM; no candidates_path")
             return
-        log.info(
-            "KERNEL entry: continuing to source-level kernel_opt after GEMM tuning",
-        )
+        log.info("KERNEL entry: running kernel_opt route=%s", optimization_route or "source")
         try:
             from ..kernel.request_handlers import run_optimization_handler
 
+            request = {
+                "candidates_path": candidates_path,
+                "session_id": self.session_dir.name,
+            }
+            if optimization_route:
+                request["optimization_route"] = optimization_route
             result = await run_optimization_handler(
-                {
-                    "candidates_path": candidates_path,
-                    "session_id": self.session_dir.name,
-                },
+                request,
                 session_dir=self.session_dir,
                 record_partial=self._record_kernel_opt_partial,
             )

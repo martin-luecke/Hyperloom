@@ -69,6 +69,8 @@ from tracelens_skill_runner import (
 )
 
 from _io_utils import append_log, atomic_write_json, read_last_lines, safe_float, utc_now
+from _hotswap_registry import enrich_candidates as enrich_hotswap_candidates
+from _hotswap_registry import is_hotswap_candidate
 from _nccl_summary_candidates import extract_collective_candidates
 
 # Standalone-tool workspace-root resolver (cannot import hyperloom.inference_optimizer.session.paths; see _paths.py).
@@ -6818,7 +6820,7 @@ def build_audit_summary(
     for cand in candidates:
         if not isinstance(cand, dict):
             continue
-        reusable = bool(cand.get("reusable_native_kernel"))
+        reusable = bool(cand.get("reusable_native_kernel")) or is_hotswap_candidate(cand)
         compact = {
             "kernel_id": cand.get("kernel_id"),
             "name": cand.get("name"),
@@ -6831,6 +6833,7 @@ def build_audit_summary(
             "tracelens_pitem_rank": cand.get("tracelens_pitem_rank"),
             "tracelens_pitem_title": cand.get("tracelens_pitem_title"),
             "bound_type": cand.get("bound_type") or "",
+            "optimization_route": cand.get("optimization_route") or "",
         }
         if reusable:
             compact["recommended_backends"] = list(cand.get("recommended_backends") or [])
@@ -6908,6 +6911,7 @@ def write_reports(
     (tracelens_dir / "system_findings").mkdir(parents=True, exist_ok=True)
     (tracelens_dir / "category_findings").mkdir(parents=True, exist_ok=True)
     enrich_candidates_with_runtime_metadata(candidates, args)
+    enrich_hotswap_candidates(candidates)
 
     manifest = {
         "trace_input": str(Path(args.trace_input).resolve()),
@@ -6935,8 +6939,16 @@ def write_reports(
     kernel_candidates_path = run_dir / "kernel_candidates.json"
     # ``hot_kernels`` is always the full ranked set; the reusable dispatch subset
     # is exposed as ``routable_kernels`` and non-routable dicts as ``skipped_kernels``.
-    routable_candidates = [c for c in candidates if isinstance(c, dict) and c.get("reusable_native_kernel") is True]
-    skipped_kernels = [c for c in candidates if isinstance(c, dict) and c.get("reusable_native_kernel") is not True]
+    routable_candidates = [
+        c
+        for c in candidates
+        if isinstance(c, dict) and (c.get("reusable_native_kernel") is True or is_hotswap_candidate(c))
+    ]
+    skipped_kernels = [
+        c
+        for c in candidates
+        if isinstance(c, dict) and c.get("reusable_native_kernel") is not True and not is_hotswap_candidate(c)
+    ]
     atomic_write_json(
         kernel_candidates_path,
         {
