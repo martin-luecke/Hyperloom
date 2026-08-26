@@ -153,3 +153,24 @@ def test_gateway_custom_headers_reach_the_worker(monkeypatch):
 
     assert env["ANTHROPIC_CUSTOM_HEADERS"] == "Ocp-Apim-Subscription-Key: anthropic-key"
     assert env["OPENAI_CUSTOM_HEADERS"] == "X-Tenant: acme"
+
+
+def test_hotswap_configuration_reaches_the_worker(monkeypatch):
+    values = {
+        "HYPERLOOM_HOTSWAP_KERNEL_REGISTRY": "/shared/registry.json",
+        "HYPERLOOM_HOTSWAP_RAISER": "/shared/bin/raise_cli",
+        "HYPERLOOM_HOTSWAP_LLVM_AS": "/shared/bin/llvm-as",
+        "HYPERLOOM_HOTSWAP_OPT": "/shared/bin/opt",
+        "HYPERLOOM_HOTSWAP_LLC": "/shared/bin/llc",
+        "HYPERLOOM_HOTSWAP_LINKER": "/shared/bin/ld.lld",
+        "HYPERLOOM_HOTSWAP_LIBRARY_PATH": "/shared/lib",
+        "HYPERLOOM_HOTSWAP_MODEL": "claude-opus-5",
+        "HYPERLOOM_HOTSWAP_MAX_ATTEMPTS": "3",
+        "HYPERLOOM_HOTSWAP_MAX_TURNS": "16",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    env = ray_runtime.safe_runtime_env()["env_vars"]
+
+    assert {name: env[name] for name in values} == values

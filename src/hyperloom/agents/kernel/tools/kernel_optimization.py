@@ -37,6 +37,14 @@ from _invocation_spec import (  # noqa: E402
     invocation_spec_filename,
     write_invocation_spec,
 )
+from _hotswap_config import (  # noqa: E402
+    DEFAULT_MAX_ATTEMPTS as HOTSWAP_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_TURNS as HOTSWAP_DEFAULT_MAX_TURNS,
+    MAX_ATTEMPTS as HOTSWAP_MAX_ATTEMPTS,
+    MAX_TURNS as HOTSWAP_MAX_TURNS,
+    bounded_int as hotswap_bounded_int,
+    resolve_toolchain as resolve_hotswap_toolchain,
+)
 from _hotswap_registry import ARTIFACT_KIND as HOTSWAP_ARTIFACT_KIND  # noqa: E402
 from _hotswap_registry import candidate_target, is_hotswap_candidate  # noqa: E402
 from _paths import workspace_root  # noqa: E402
@@ -2064,29 +2072,7 @@ def invoke_backend(
 
 def _hotswap_toolchain() -> dict[str, str]:
     """Resolve the HotSwap raiser and matching LLVM command-line tools."""
-    raiser = os.environ.get("HYPERLOOM_HOTSWAP_RAISER", "").strip()
-    inferred_bin: Path | None = None
-    if raiser:
-        raiser_path = Path(raiser).expanduser()
-        if len(raiser_path.parents) > 3:
-            candidate = raiser_path.parents[3] / "bin"
-            if candidate.is_dir():
-                inferred_bin = candidate
-
-    def _tool(env_name: str, command: str) -> str:
-        configured = os.environ.get(env_name, "").strip()
-        if configured:
-            return configured
-        inferred = inferred_bin / command if inferred_bin is not None else None
-        return str(inferred) if inferred is not None and inferred.exists() else command
-
-    return {
-        "raiser": raiser,
-        "llvm_as": _tool("HYPERLOOM_HOTSWAP_LLVM_AS", "llvm-as"),
-        "opt": _tool("HYPERLOOM_HOTSWAP_OPT", "opt"),
-        "llc": _tool("HYPERLOOM_HOTSWAP_LLC", "llc"),
-        "linker": _tool("HYPERLOOM_HOTSWAP_LINKER", "ld.lld"),
-    }
+    return resolve_hotswap_toolchain()
 
 
 def _run_hotswap_ir_attempt(
@@ -2117,9 +2103,16 @@ def _run_hotswap_ir_attempt(
     workspace = run_dir / "hotswap_ir" / attempt_id
     timeout_s = max(60, int(float(getattr(args, "budget_minutes", 60) or 60) * 60))
     try:
-        max_attempts = int(os.environ.get("HYPERLOOM_HOTSWAP_MAX_ATTEMPTS", "3"))
-        if max_attempts < 1 or max_attempts > 8:
-            raise ValueError("HYPERLOOM_HOTSWAP_MAX_ATTEMPTS must be between 1 and 8")
+        max_attempts = hotswap_bounded_int(
+            "HYPERLOOM_HOTSWAP_MAX_ATTEMPTS",
+            default=HOTSWAP_DEFAULT_MAX_ATTEMPTS,
+            maximum=HOTSWAP_MAX_ATTEMPTS,
+        )
+        max_turns = hotswap_bounded_int(
+            "HYPERLOOM_HOTSWAP_MAX_TURNS",
+            default=HOTSWAP_DEFAULT_MAX_TURNS,
+            maximum=HOTSWAP_MAX_TURNS,
+        )
         result = asyncio.run(
             backend.prepare_validate_and_optimize_binary(
                 candidate,
@@ -2128,6 +2121,7 @@ def _run_hotswap_ir_attempt(
                 model=os.environ.get("HYPERLOOM_HOTSWAP_MODEL", "").strip() or None,
                 attempt_name="opus-edit",
                 max_attempts=max_attempts,
+                max_turns=max_turns,
                 timeout_seconds=timeout_s,
             )
         )

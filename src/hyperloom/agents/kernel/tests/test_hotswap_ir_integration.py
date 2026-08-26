@@ -253,7 +253,10 @@ def test_hotswap_attempt_normalizes_backend_result(tmp_path: Path, monkeypatch) 
     candidate_ir = tmp_path / "candidate.ll"
     candidate_ir.write_text("define amdgpu_kernel void @device_kernel() { ret void }\n")
 
+    captured = {}
+
     async def run(*_args, **kwargs):
+        captured.update(kwargs)
         workspace = Path(kwargs["workspace"])
         attempt = workspace / "attempts" / "opus-edit"
         attempt.mkdir(parents=True)
@@ -278,6 +281,7 @@ def test_hotswap_attempt_normalizes_backend_result(tmp_path: Path, monkeypatch) 
         lambda _name: SimpleNamespace(prepare_validate_and_optimize_binary=run),
     )
     monkeypatch.setenv("HYPERLOOM_HOTSWAP_RAISER", "/tmp/raise_cli")
+    monkeypatch.setenv("HYPERLOOM_HOTSWAP_MAX_TURNS", "16")
     args = argparse.Namespace(dry_run=False, budget_minutes=1)
     result = kernel_optimization._run_hotswap_ir_attempt(
         args=args,
@@ -290,6 +294,7 @@ def test_hotswap_attempt_normalizes_backend_result(tmp_path: Path, monkeypatch) 
     assert result["promotable"] is True
     assert result["micro_speedup"] == 1.2
     assert result["artifact_bundle"]["install_target"] == candidate["install_target"]
+    assert captured["max_turns"] == 16
 
 
 def test_kernel_optimization_cli_routes_binary_without_source(tmp_path: Path, monkeypatch, capsys) -> None:

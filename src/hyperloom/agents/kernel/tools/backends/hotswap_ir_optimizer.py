@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - supports direct execution beside the b
 _SCHEMA_VERSION = 1
 _DEFAULT_MODEL = "claude-opus-5"
 _DEFAULT_TIMEOUT_SECONDS = 900
+_MAX_MODEL_TURNS = 64
 _DIAGNOSTIC_LIMIT = 8000
 _ALLOWED_TOOLS = ("Read", "Edit")
 _DISALLOWED_TOOLS = (
@@ -218,6 +219,8 @@ async def edit_attempt_with_claude(
     feedback: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Let one Claude agent edit only this attempt's candidate.ll."""
+    if max_turns < 1 or max_turns > _MAX_MODEL_TURNS:
+        raise ValueError(f"max_turns must be between 1 and {_MAX_MODEL_TURNS}")
     root = Path(attempt).expanduser().resolve()
     manifest = _load_attempt(root)
     candidate = root / str(manifest["candidate_ir"])
@@ -431,6 +434,7 @@ async def run_optimization_attempt(
     model: str | None = None,
     attempt_name: str | None = None,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
+    max_turns: int = 8,
     sdk_module: Any | None = None,
     seed_ir_path: str | Path | None = None,
     trace_context: Mapping[str, Any] | None = None,
@@ -448,6 +452,7 @@ async def run_optimization_attempt(
         attempt_path,
         model=model,
         timeout_seconds=timeout_seconds,
+        max_turns=max_turns,
         sdk_module=sdk_module,
         trace_context=trace_context,
         feedback=feedback,
@@ -529,6 +534,7 @@ async def run_optimization_loop(
     model: str | None = None,
     attempt_name: str = "opus-edit",
     max_attempts: int = 3,
+    max_turns: int = 8,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
     sdk_module: Any | None = None,
     trace_context: Mapping[str, Any] | None = None,
@@ -564,6 +570,7 @@ async def run_optimization_loop(
                 model=model,
                 attempt_name=name,
                 timeout_seconds=remaining,
+                max_turns=max_turns,
                 sdk_module=sdk_module,
                 seed_ir_path=seed_ir_path,
                 trace_context=trace_context,
@@ -639,6 +646,7 @@ async def prepare_validate_and_optimize_binary(
     model: str | None = None,
     attempt_name: str | None = None,
     max_attempts: int = 3,
+    max_turns: int = 8,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
     sdk_module: Any | None = None,
 ) -> dict[str, Any]:
@@ -712,6 +720,7 @@ async def prepare_validate_and_optimize_binary(
         model=model,
         attempt_name=attempt_name or "opus-edit",
         max_attempts=max_attempts,
+        max_turns=max_turns,
         timeout_seconds=timeout_seconds,
         sdk_module=sdk_module,
         trace_context=_trace_context(candidate),
@@ -739,6 +748,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--opt-level", type=int, default=3)
     parser.add_argument("--model", default="")
     parser.add_argument("--attempt-name", default="")
+    parser.add_argument("--max-turns", type=int, default=8)
     parser.add_argument("--timeout-seconds", type=int, default=_DEFAULT_TIMEOUT_SECONDS)
     args = parser.parse_args(argv)
     try:
@@ -754,6 +764,7 @@ def _main(argv: list[str] | None = None) -> int:
                 opt_level=args.opt_level,
                 model=args.model or None,
                 attempt_name=args.attempt_name or None,
+                max_turns=args.max_turns,
                 timeout_seconds=args.timeout_seconds,
             )
         )

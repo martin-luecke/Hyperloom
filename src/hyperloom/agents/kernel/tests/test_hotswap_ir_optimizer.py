@@ -191,6 +191,7 @@ print(json.dumps({
         evaluator_argv=[str(evaluator)],
         model="claude-opus-5",
         attempt_name="smoke",
+        max_turns=16,
         sdk_module=_fake_sdk(captured),
     )
 
@@ -201,6 +202,7 @@ print(json.dumps({
     assert captured["options"]["tools"] == ["Read", "Edit"]
     assert captured["options"]["allowed_tools"] == ["Read", "Edit"]
     assert captured["options"]["setting_sources"] == []
+    assert captured["options"]["max_turns"] == 16
     assert "Bash" in captured["options"]["disallowed_tools"]
     assert json.loads((workspace / "attempts" / "smoke" / "result.json").read_text())["promotable"] is True
 

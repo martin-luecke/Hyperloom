@@ -429,6 +429,19 @@ SAFE_ENV_KEYS = (
     "FORGE_CLAUDE_MODEL",
     "FORGE_CODEX_MODEL",
     "GEAK_E2E_TIMEOUT_S",
+    # HotSwap binary-to-IR route. These must cross the Ray boundary because
+    # kernel optimization runs on workers, while operators configure the route
+    # in the coordinator environment.
+    "HYPERLOOM_HOTSWAP_KERNEL_REGISTRY",
+    "HYPERLOOM_HOTSWAP_RAISER",
+    "HYPERLOOM_HOTSWAP_LLVM_AS",
+    "HYPERLOOM_HOTSWAP_OPT",
+    "HYPERLOOM_HOTSWAP_LLC",
+    "HYPERLOOM_HOTSWAP_LINKER",
+    "HYPERLOOM_HOTSWAP_LIBRARY_PATH",
+    "HYPERLOOM_HOTSWAP_MODEL",
+    "HYPERLOOM_HOTSWAP_MAX_ATTEMPTS",
+    "HYPERLOOM_HOTSWAP_MAX_TURNS",
     # Scoring/profiler/run knobs read by GEAK itself; stripped at the Ray
     # boundary without this allowlist entry.
     "GEAK_SCORE_TARGET",
